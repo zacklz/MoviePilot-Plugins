@@ -10,7 +10,7 @@
 [![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
 
-> 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（NGi / MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。  
+> 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（Yori（原 NGi）/ MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。
 > 用 **「视频全程不下盘、不上传，本地只读写轻量 STRM 与元数据」** 的全云端思路，彻底替代传统「下载到本地 → 本地整理刮削 → 重新上传网盘」的沉重流程，并打通 **云端清洗转移 → STRM 硬链刮削 → Emby 看完即删联动清 115 → AVdb LTX 破解洗版 → 三端一致性巡检** 的完整闭环。
 
 ---
@@ -25,7 +25,7 @@
 
 1. **路线 A：下载到本地 → 本地整理 & 刮削元数据 → 重新上传回 115 → 再同步回本地生成 STRM**
    - 先用下载器把动辄 5~10 GB 的原始视频下到本地硬盘；
-   - 在本地剔除广告域名/杂文件、重命名规范化，再用刮削器（MDCx / NGi 等）生成 NFO、封面、剧照、字幕并按演员/番号整理成标准目录；
+   - 在本地剔除广告域名/杂文件、重命名规范化，再用刮削器（MDCx / Yori（原 NGi）等）生成 NFO、封面、剧照、字幕并按演员/番号整理成标准目录；
    - 再把整理好的整套视频 + 元数据上传回 115 网盘，等云盘同步完再由 STRM 工具拉回本地给 Emby 扫库。
    - **弊端**：本地硬盘反复读写吃满空间、家宽上传瓶颈极慢、每部片要“下一次 + 传一次”双倍流量与耗时；后期想删片或洗版时，网盘和本地还是两张皮。
 2. **路线 B：直接把 115 通过 FUSE 挂载给刮削器硬刮**
@@ -41,7 +41,7 @@
   - 本插件仅通过 **CD2 WebDAV 协议** 在云端完成「番号/片名提纯 → 广告与杂文件清理 → `MOVE` 秒移平铺到云端待刮削目录（`cloud_inbox`）→ 清理搬空后的空壳子目录」——全程不读取视频流、不占本地磁盘、不耗上行带宽。
 - **元数据与刮削全部留在 NAS 本地磁盘（极速、安全、免风控）**：
   - OneStrm / Symedia 只监听干净的 `cloud_inbox`，为每个云端视频生成一个几百字节的本地 `.strm` 文件（`local_inbox`）；
-  - 本地刮削器（如 NGi / MDC-NG）只对本地 `.strm` 做 **硬链接（Hardlink）** 输出到成品媒体库目录（`local_library`），并把 NFO、高清封面、剧照、字幕全部保存在本地 SSD/HDD，**完全不需要把元数据上传回 115**，也不会穿透 115 触发风控。
+  - 本地刮削器（如 Yori（原 NGi）/ MDC-NG）只对本地 `.strm` 做 **硬链接（Hardlink）** 输出到成品媒体库目录（`local_library`），并把 NFO、高清封面、剧照、字幕全部保存在本地 SSD/HDD，**完全不需要把元数据上传回 115**，也不会穿透 115 触发风控。
 - **SQLite Inode 硬链索引打通反向闭环**：
   - 无论刮削器把成品库 `.strm` 重命名成什么样子（如 `ABC-123-UC.strm` → `ABC-123-LTX破解-C.strm`），它与 `local_inbox` 里的原 `.strm` 共享同一个底层 **Inode**；
   - Emby 看完点删除后，插件借由 Inode 索引 + 4 重安全护栏毫秒级反查出精准的 115 源文件并单文件删除，同时清理本地硬链 STRM。
@@ -74,7 +74,7 @@ flowchart TB
         direction LR
         A["115 云端下载目录<br/>(AVdb / 离线直落)"] -->|"① 云端清洗转移<br/>CD2 WebDAV 秒移 + 清杂 + 清空壳"| B["115 云端待刮削目录<br/>(纯平铺干净视频)"]
         B -->|"OneStrm / Symedia<br/>只生成 KB 级 STRM"| C["本地原始 STRM 目录<br/>(不动原文件)"]
-        C -->|"NGi / 刮削器<br/>硬链输出 + 本地写 NFO/封面"| D["本地成品媒体库<br/>(STRM + 本地元数据)"]
+        C -->|"Yori（原 NGi）/ 刮削器<br/>硬链输出 + 本地写 NFO/封面"| D["本地成品媒体库<br/>(STRM + 本地元数据)"]
         D -->|"Emby / Jellyfin 播放"| E["看完在 Emby 删除"]
         E -->|"library.deleted Webhook"| F["② Emby 删片清 115<br/>(4重护栏 + Inode 反查)"]
         F -->|"校验通过 → 单删 115 源文件"| B
@@ -137,7 +137,7 @@ flowchart TB
 | 护栏 | 防护场景 | 处理行为 |
 |---|---|---|
 | **① 路径白名单** | 误触普通影视库或其他非托管目录 | 不在配置分区内的删除事件直接静默忽略 |
-| **② 冷却 + 洗版避让** | NGi / 刮削器洗版升级或重命名 | 等待冷却秒数后复查：同目录有新 `.strm`（若命中 LTX 队列则自动事件接力验收）或存在近期洗版回收记录时，保护不删 115 |
+| **② 冷却 + 洗版避让** | Yori（原 NGi）/ 刮削器洗版升级或重命名 | 等待冷却秒数后复查：同目录有新 `.strm`（若命中 LTX 队列则自动事件接力验收）或存在近期洗版回收记录时，保护不删 115 |
 | **③ 硬链唯一 + 目录边界** | 同片源仍有其他硬链，或 STRM 路径越界 | 强制校验原始 `.strm` 的 `st_nlink == 1` 且解析出的云端路径严格位于 `cloud_inbox` 内；WebDAV 删前强制 `PROPFIND` 拒绝目录 |
 | **④ 滑动窗口批量熔断** | Emby 误删整个资料库 / 异常扫库风暴 | 默认 60 秒内超过 5 条删片事件立即熔断，停止所有云端删除并推送高优告警 |
 
@@ -195,7 +195,7 @@ Emby / Jellyfin 容器侧：
 - **硬链同盘铁律**：`③ 本地原始 STRM` 与 `④ 本地成品媒体库` **必须位于同一个挂载卷 / 同一块磁盘分区**，否则无法创建硬链接，Inode 索引将无法关联。
 - **下载隔离**：下载任务统一推送到 `① 云端下载目录`，不要直接下进 `② 云端待刮削目录`，让插件先清洗改名后再移入。
 
-### 2. 刮削器（NGi / MDC-NG / MetaTube）硬链刮削规范（核心！）
+### 2. 刮削器（Yori（原 NGi）/ MDC-NG / MetaTube）硬链刮削规范（核心！）
 - **必须使用「硬链接（Hardlink）」模式**：输入设为 `③ 本地原始 STRM`，输出设为 `④ 本地成品媒体库`；**严禁使用移动/剪切/原位重命名**。
 - **好处**：原 `.strm` 不动，OneStrm 不会反复重建触发死循环；成品与原 `.strm` 共享 Inode，改名后依然 100% 精准反查 115；删片前可校验 `st_nlink == 1` 防误删。
 - **与 `RemoveLink` 共存**：本地实体 PT 目录继续由 `RemoveLink` 管理，**请勿将 115 STRM 目录加入 `RemoveLink`**，避免与本插件或洗版流程冲突。
@@ -236,7 +236,7 @@ Emby / Jellyfin 容器侧：
 |---|---|---|---|
 | **插件宿主** | **MoviePilot** | https://github.com/jxxghp/MoviePilot | 提供 v3/v2 插件运行环境、定时调度、定向消息通知与 Emby Webhook 接收 |
 | **订阅与采集下载** | **AVdb** (`AVdb-Only`) | https://github.com/li-peifeng/AVdb-Only （[使用文档](https://docs.peifeng.li/docs/post-11/page-41)） | JavDB 订阅/演员追踪、多站采集与自动推送 115 离线下载 |
-| **元数据刮削与洗版** | **NGi** (`MDC-NGi`) | https://github.com/li-peifeng/NGi | Rust + Next.js 高速刮削器，支持本地硬链输出、NFO/封面生成与洗版升级 |
+| **元数据刮削与洗版** | **Yori**（原 NGi / MDC-NGi） | https://github.com/li-peifeng/Yori | Rust + Next.js 高速刮削器，支持本地硬链输出、NFO/封面生成与洗版升级 |
 | **网盘 WebDAV** | **CloudDrive2** | https://www.clouddrive2.com | 提供 115 WebDAV 接口（免宿主机 FUSE 挂载） |
 | **STRM 生成** | **OneStrm** / **Symedia** | 按个人偏好选用 | 监听干净的云端待刮削目录并生成本地轻量 `.strm` 文件 |
 

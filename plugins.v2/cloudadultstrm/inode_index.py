@@ -1,6 +1,6 @@
 """Universal SQLite Inode index linking library .strm files to inbox .strm & 115 cloud paths.
 
-Scraper-agnostic: works with NGi, MDC-NG, MetaTube, or manual hardlink libraries.
+Scraper-agnostic: works with Yori (formerly NGi), MDC-NG, MetaTube, or manual hardlink libraries.
 """
 from __future__ import annotations
 

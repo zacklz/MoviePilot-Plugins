@@ -1392,7 +1392,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "model": "local_library_root",
                                                             "label": "④ 本地成品媒体库目录（MP视角）",
                                                             "placeholder": "/strm/adult",
-                                                            "hint": "NGi / 刮削器硬链输出后的最终成品库根目录",
+                                                            "hint": "Yori（原 NGi）/ 刮削器硬链输出后的最终成品库根目录",
                                                             "persistent-hint": True,
                                                         },
                                                     }
