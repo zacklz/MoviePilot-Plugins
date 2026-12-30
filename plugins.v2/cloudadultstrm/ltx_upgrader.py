@@ -443,6 +443,7 @@ class LtxUpgrader:
         downloader: str = "clouddrive",
         batch_limit: int = 5,
         emby_dates: Optional[Dict[str, int]] = None,
+        extra_sources: Optional[Dict[str, Dict[str, List[str]]]] = None,
         logger_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.rules = [r for r in rules if r.region == "JP"]
@@ -463,7 +464,35 @@ class LtxUpgrader:
         self.downloader = (downloader or "clouddrive").strip()
         self.batch_limit = max(1, int(batch_limit or 5))
         self.emby_dates = emby_dates or {}
+        self.extra_sources = extra_sources or {}
         self._log = logger_fn or (lambda msg: None)
+
+    def _pick_extra_source_article(self, code: str, blocked: Set[str]) -> Optional[dict]:
+        """Fallback to supplementary sources (e.g. Jasna-LTX) only when AVdb has no match
+        and exactly one unambiguous non-blocked resource link exists."""
+        for src_name, src_map in self.extra_sources.items():
+            raw_links = src_map.get(code) or []
+            if not raw_links:
+                continue
+            unique: Dict[str, str] = {}
+            for link in raw_links:
+                clean = str(link or "").strip()
+                ident = resource_identity(clean)
+                if not ident or ident in blocked:
+                    continue
+                unique.setdefault(ident, clean)
+            if len(unique) != 1:
+                continue
+            ident, chosen = next(iter(unique.items()))
+            return {
+                "tid": 0,
+                "title": f"{code} {src_name}",
+                "magnet": chosen,
+                "source": src_name,
+                "raw_link": chosen,
+                "resource_id": ident,
+            }
+        return None
 
     def _resolve_added_date(self, rule: ZoneRule, strm_path: Path) -> Tuple[Optional[int], str]:
         """Resolve library entry timestamp: Emby DateCreated -> NFO <dateadded> -> file mtime."""
@@ -817,12 +846,22 @@ class LtxUpgrader:
                         if identity not in blocked and (identity or code not in failed_codes):
                             allowed.append(article)
                     candidates = allowed
-                if not candidates:
+                if candidates:
+                    art = {**candidates[0], "source": "AVdb", "raw_link": ""}
+                elif self.extra_sources:
+                    extra_art = self._pick_extra_source_article(code, blocked)
+                    if not extra_art:
+                        continue
+                    art = extra_art
+                else:
                     continue
 
                 # Skip if already tracked in active/finished state
                 existing = self.store.get(code)
                 if existing and existing.get("status") in ("SUBMITTED", "COMPLETED"):
+                    report.skipped_history += 1
+                    continue
+                if art.get("raw_link") and existing and existing.get("status") == "REVIEW":
                     report.skipped_history += 1
                     continue
                 if code in downloaded_history:
@@ -891,7 +930,9 @@ class LtxUpgrader:
                     )
 
                 report.candidates_found += 1
-                art = candidates[0]
+                source_name = str(art.get("source") or "AVdb")
+                raw_link = str(art.get("raw_link") or "")
+                res_id = str(art.get("resource_id") or resource_identity(art.get("magnet") or ""))
                 meta = read_movie_nfo_meta(primary_strm, code=code)
                 upgrade_label = "老破解 → LTX" if reason == "old_crack" else "有码 → LTX"
                 idx_entry = self.index.lookup_by_library_path(str(primary_strm)) or {}
@@ -909,6 +950,7 @@ class LtxUpgrader:
                     except OSError:
                         old_cloud = ""
 
+                src_suffix = f"，来源 {source_name}" if source_name != "AVdb" else ""
                 if submitted_this_run >= self.batch_limit:
                     self.store.upsert(
                         code=code,
@@ -920,14 +962,18 @@ class LtxUpgrader:
                         old_cloud_path=old_cloud,
                         avdb_tid=art["tid"],
                         avdb_title=art["title"],
-                        detail=f"命中 {reason_cn}，等待下一批次推送（当前批次上限 {self.batch_limit} 部）",
+                        detail=f"命中 {reason_cn}{src_suffix}，等待下一批次推送（当前批次上限 {self.batch_limit} 部）",
                     )
                     continue
 
                 if self.dry_run:
                     submitted_this_run += 1
                     report.dry_would_submit += 1
-                    detail = f"演练命中（{reason_cn}）：拟推 AVdb tid={art['tid']} 至 {rule.cloud_staging}"
+                    detail = (
+                        f"演练命中（{reason_cn}，来源 {source_name}）：拟推 {source_name} 至 {rule.cloud_staging}"
+                        if raw_link
+                        else f"演练命中（{reason_cn}）：拟推 AVdb tid={art['tid']} 至 {rule.cloud_staging}"
+                    )
                     self.store.upsert(
                         code=code,
                         zone_name=rule.name,
@@ -951,25 +997,38 @@ class LtxUpgrader:
                             "reason": reason,
                             "upgrade_label": upgrade_label,
                             "tid": art["tid"],
+                            "source": source_name,
                         }
                     )
                     continue
 
                 try:
-                    self.avdb.submit_download(
-                        tid=art["tid"],
-                        downloader=self.downloader,
-                        save_path=rule.cloud_staging,
-                    )
+                    if raw_link:
+                        self.avdb.submit_snapshot(
+                            code=code,
+                            link=raw_link,
+                            downloader=self.downloader,
+                            save_path=rule.cloud_staging,
+                        )
+                    else:
+                        self.avdb.submit_download(
+                            tid=art["tid"],
+                            downloader=self.downloader,
+                            save_path=rule.cloud_staging,
+                        )
                     submitted_this_run += 1
                     report.submitted += 1
-                    detail = f"已推送 LTX 破解版下载（{reason_cn}，tid={art['tid']}）→ {rule.cloud_staging}"
+                    detail = (
+                        f"已推送 LTX 破解版下载（{reason_cn}，来源 {source_name}）→ {rule.cloud_staging}"
+                        if raw_link
+                        else f"已推送 LTX 破解版下载（{reason_cn}，tid={art['tid']}）→ {rule.cloud_staging}"
+                    )
                     self.store.upsert(
                         code=code,
                         zone_name=rule.name,
                         reason=reason,
                         status="SUBMITTED",
-                        resource_id=resource_identity(art.get("magnet") or ""),
+                        resource_id=res_id,
                         old_library_path=str(primary_strm),
                         old_inbox_path=old_inbox,
                         old_cloud_path=old_cloud,
@@ -989,17 +1048,24 @@ class LtxUpgrader:
                             "reason": reason,
                             "upgrade_label": upgrade_label,
                             "tid": art["tid"],
+                            "source": source_name,
                         }
                     )
-                    self._log(f"[LTX] SUBMITTED {code} tid={art['tid']} -> {rule.cloud_staging}")
+                    tag = f"source={source_name}" if raw_link else f"tid={art['tid']}"
+                    self._log(f"[LTX] SUBMITTED {code} {tag} -> {rule.cloud_staging}")
                 except Exception as exc:
                     report.errors += 1
-                    detail = f"推送 AVdb 下载失败：{exc}"
+                    if raw_link:
+                        detail = f"推送 {source_name} 未获明确回执，请核对 AVdb 和下载器，未自动重试：{exc}"
+                        fail_status = "REVIEW"
+                    else:
+                        detail = f"推送 AVdb 下载失败：{exc}"
+                        fail_status = "FAILED"
                     self.store.upsert(
                         code=code,
                         zone_name=rule.name,
                         reason=reason,
-                        status="FAILED",
+                        status=fail_status,
                         old_library_path=str(primary_strm),
                         old_inbox_path=old_inbox,
                         old_cloud_path=old_cloud,
@@ -1018,8 +1084,9 @@ class LtxUpgrader:
                             "reason": reason,
                             "upgrade_label": upgrade_label,
                             "tid": art["tid"],
+                            "source": source_name,
                         }
                     )
-                    self._log(f"[LTX] FAILED {code}: {exc}")
+                    self._log(f"[LTX] {fail_status} {code}: {exc}")
 
         return report

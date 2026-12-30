@@ -58,9 +58,6 @@ from .organizer import CloudOrganizer
 from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
 
-DEFAULT_SNAPSHOT_TIME = "11:00"
-DEFAULT_SNAPSHOT_JITTER_MINUTES = 30
-MAX_SNAPSHOT_JITTER_MINUTES = 180
 MAX_AUDIT_ITEMS = 80
 MAX_DAILY_GROUPS = 14
 MAX_LTX_HISTORY_ROWS = 2000
@@ -74,7 +71,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.3.3"
+    plugin_version = "2.4.0"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -146,12 +143,7 @@ class CloudAdultStrm(_PluginBase):
     _ltx_cd2_check = False
     _ltx_cd2_url = ""
     _ltx_cd2_token = ""
-    _snapshot_daily = False
-    _snapshot_schedule: Optional[Tuple[int, int, int]] = None
-    _snapshot_enabled = False
-    _snapshot_auto = False
-    _snapshot_reviews = ""
-    _snapshot_lock = threading.Lock()
+    _ltx_jasna_enabled = False
     _ltx_lock = threading.Lock()
     _post_ltx_stop_event: Optional[threading.Event] = None
     _avdb_ltx_cache_ts: float = 0.0
@@ -199,13 +191,11 @@ class CloudAdultStrm(_PluginBase):
         self._ltx_cd2_check = config.get("ltx_cd2_check") is True
         self._ltx_cd2_url = (config.get("ltx_cd2_url") or "").strip()
         self._ltx_cd2_token = (config.get("ltx_cd2_token") or "").strip()
-        self._snapshot_auto = config.get("snapshot_auto") is True
-        self._snapshot_enabled = config.get("snapshot_enabled") is True
-        self._snapshot_reviews = (config.get("snapshot_reviews") or "").strip()
-        self._snapshot_daily = bool(config.get("ltx_snapshot_daily", False))
-        self._snapshot_schedule = self._parse_snapshot_schedule(config)
-        if self._snapshot_daily and self._snapshot_schedule is None:
-            logger.error("[CloudAdultStrm] 每日快照已暂停，请检查开始时间（HH:MM）和最大随机延迟（1～180 分钟）")
+        if "ltx_jasna_enabled" in config:
+            self._ltx_jasna_enabled = bool(config.get("ltx_jasna_enabled", False))
+        else:
+            # Seamless migration for existing users who enabled auto snapshot wash in v2.3.x
+            self._ltx_jasna_enabled = bool(config.get("snapshot_enabled") and config.get("snapshot_auto"))
         self._ltx_enabled = bool(config.get("ltx_enabled", False))
         self._ltx_dry_run = bool(config.get("ltx_dry_run", True))
         self._ltx_cron = (config.get("ltx_cron") or "30 15 * * *").strip()
@@ -253,20 +243,15 @@ class CloudAdultStrm(_PluginBase):
         run_idx_now = bool(config.get("run_rebuild_index_now", False))
         run_ins_now = bool(config.get("run_inspect_now", False))
         run_ltx_now = bool(config.get("run_ltx_now", False))
-        run_snapshot = bool(config.get("run_snapshot_now", False))
-        run_submit = config.get("run_snapshot_submit") is True
         failed_code = str(config.get("ltx_confirm_failed") or "").strip().upper()
         if failed_code:
             config["ltx_confirm_failed"] = ""
-            config["run_ltx_now"] = config["run_snapshot_submit"] = False
-            config["run_snapshot_now"] = config["run_organize_now"] = False
+            config["run_ltx_now"] = config["run_organize_now"] = False
             config["run_inspect_now"] = config["run_rebuild_index_now"] = False
             self.update_config(config)
             self._confirm_ltx_download_failure(failed_code)
             return
-        if run_org_now or run_idx_now or run_ins_now or run_ltx_now or run_snapshot or run_submit:
-            config["run_snapshot_submit"] = False
-            config["run_snapshot_now"] = False
+        if run_org_now or run_idx_now or run_ins_now or run_ltx_now:
             config["run_organize_now"] = False
             config["run_rebuild_index_now"] = False
             config["run_inspect_now"] = False
@@ -278,13 +263,6 @@ class CloudAdultStrm(_PluginBase):
                 threading.Thread(target=self.run_organize_task, daemon=True).start()
             if run_ins_now:
                 threading.Thread(target=self.run_inspect_task, daemon=True).start()
-            if run_submit:
-                if run_snapshot or run_ltx_now or run_org_now or run_ins_now or run_idx_now:
-                    logger.warning("[CloudAdultStrm] 同时选择了其他立即任务，未启动快照提交")
-                else:
-                    threading.Thread(target=self.run_snapshot_submit, daemon=True).start()
-            if run_snapshot:
-                threading.Thread(target=self.run_snapshot_preview, daemon=True).start()
             if run_ltx_now:
                 threading.Thread(target=self.run_ltx_upgrade_task, daemon=True).start()
 
@@ -965,9 +943,11 @@ class CloudAdultStrm(_PluginBase):
                     up_lbl = ev.get("upgrade_label") or (
                         "老破解 → LTX" if ev.get("reason") == "old_crack" else "有码 → LTX"
                     )
+                    src_name = str(ev.get("source") or "").strip()
+                    src_tag = f" · {src_name}" if src_name and src_name != "AVdb" else ""
                     lines.append(f"{idx}. {code}｜{actors}")
-                    lines.append(f"   发行 {rel} · {up_lbl}")
-                    blocks.append((f"{code} · {actors}", f"发行 {rel} ｜ {up_lbl}"))
+                    lines.append(f"   发行 {rel} · {up_lbl}{src_tag}")
+                    blocks.append((f"{code} · {actors}", f"发行 {rel} ｜ {up_lbl}{src_tag}"))
             else:
                 lines.append(f"• 本轮共推送 {pushed_count} 部（暂无明细）")
                 blocks.append((f"{push_label} {pushed_count} 部", "暂无明细"))
@@ -1097,22 +1077,12 @@ class CloudAdultStrm(_PluginBase):
             services.append(
                 {
                     "id": "CloudAdultStrm_ltx",
-                    "name": "115成人STRM · AVdb LTX 破解洗版",
+                    "name": "115成人STRM · LTX 破解洗版",
                     "trigger": CronTrigger.from_crontab(self._ltx_cron),
                     "func": self.run_ltx_upgrade_task,
                     "kwargs": {},
                 }
             )
-        if self._snapshot_daily and self._snapshot_schedule:
-            hour, minute, delay = self._snapshot_schedule
-            live = self._snapshot_live_daily()
-            services.append({
-                "id": "CloudAdultStrm_snapshot",
-                "name": "115成人STRM · Jasna-LTX " + ("每日清单洗版" if live else "每日快照只读预演"),
-                "trigger": CronTrigger(hour=hour, minute=minute, jitter=delay * 60),
-                "func": self.run_snapshot_daily if live else self.run_snapshot_preview,
-                "kwargs": {},
-            })
         if self._ltx_enabled and self._ltx_cd2_check and self._avdb_downloader.lower() == "clouddrive":
             services.append({
                 "id": "CloudAdultStrm_ltx_download_status",
@@ -1172,54 +1142,6 @@ class CloudAdultStrm(_PluginBase):
         logger.info(
             f"[CloudAdultStrm] 已预约 LTX 智能退避接力转移（本次推送 {submitted_count} 部，档位 {mins_desc}，洗完自动提前收工）"
         )
-
-    @staticmethod
-    def _parse_snapshot_schedule(config: dict) -> Optional[Tuple[int, int, int]]:
-        start = str(config.get("snapshot_time", DEFAULT_SNAPSHOT_TIME)).strip()
-        delay = str(config.get("snapshot_jitter_minutes", DEFAULT_SNAPSHOT_JITTER_MINUTES)).strip()
-        if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", start):
-            return None
-        if not re.fullmatch(r"[0-9]{1,3}", delay) or not 1 <= int(delay) <= MAX_SNAPSHOT_JITTER_MINUTES:
-            return None
-        hour, minute = map(int, start.split(":"))
-        return hour, minute, int(delay)
-
-    def _snapshot_schedule_label(self) -> str:
-        if not self._snapshot_daily:
-            return "每日同步关闭"
-        if self._snapshot_schedule is None:
-            return "每日同步暂停，请检查开始时间和最大随机延迟"
-        hour, minute, delay = self._snapshot_schedule
-        end_hour, end_minute = divmod(hour * 60 + minute + delay, 60)
-        tomorrow = "次日 " if end_hour >= 24 else ""
-        mode = "按清单自动提交" if self._snapshot_live_daily() else "只读预演"
-        return f"每日 {hour:02}:{minute:02}～{tomorrow}{end_hour % 24:02}:{end_minute:02} 随机执行 · {mode}"
-
-    def _snapshot_live_daily(self) -> bool:
-        return bool(self._enabled and self._snapshot_daily and self._snapshot_schedule and self._snapshot_auto
-                    and self._snapshot_enabled and self._ltx_enabled
-                    and not self._ltx_dry_run and self._snapshot_reviews)
-
-    def run_snapshot_daily(self) -> Optional[dict]:
-        if self._snapshot_live_daily():
-            return self.run_snapshot_submit()
-        return self.run_snapshot_preview() if self._enabled and self._snapshot_daily and self._snapshot_schedule else None
-
-    def run_snapshot_preview(self) -> Optional[dict]:
-        """A scheduled or manual preview has no access to the submit branch."""
-        return self._snapshot_task(submit=False)
-
-    def run_snapshot_submit(self) -> Optional[dict]:
-        if not (self._enabled and self._ltx_enabled and self._snapshot_enabled and not self._ltx_dry_run):
-            logger.warning("[CloudAdultStrm] 正式提交未开启或处于演练模式，本次不提交")
-            return None
-        if not self._ltx_lock.acquire(blocking=False):
-            logger.warning("[CloudAdultStrm] AVdb 洗版进行中，未提交快照任务")
-            return None
-        try:
-            return self._snapshot_task(submit=True)
-        finally:
-            self._ltx_lock.release()
 
     def _build_offline_client(self) -> Optional[OfflineDownloadClient]:
         url, token = self._ltx_cd2_url, self._ltx_cd2_token
@@ -1308,38 +1230,12 @@ class CloudAdultStrm(_PluginBase):
             f"115 离线下载失败 {len(codes)} 部\n{names}\n已排除失败资源。原版保留，后续继续匹配其他版本。",
         )
 
-    def _notify_snapshot_submission(self, batch: dict, followup: bool) -> None:
-        submitted, review = batch["submitted"], batch["review"]
-        lines = [f"AVdb 已受理 {len(submitted)} 部，需核对 {len(review)} 部"]
-        if submitted:
-            lines.append("、".join(submitted[:20]) + (f" 等 {len(submitted)} 部" if len(submitted) > 20 else ""))
-            lines.append("等待离线下载和入库验收。")
-        if review:
-            lines.append(f"未获明确回执 {'、'.join(review)}，已暂停本批。")
-        if followup:
-            lines.append("已安排后续云端整理。")
-        self._send_notify("115成人STRM管家 · Jasna-LTX 洗版报告", "\n".join(lines))
-
-    def _snapshot_task(self, *, submit: bool) -> Optional[dict]:
-        if not self._snapshot_lock.acquire(blocking=False):
-            logger.info("[CloudAdultStrm] 每日快照任务正在运行，跳过重复触发")
-            return None
+    def _load_extra_ltx_sources(self) -> Dict[str, Dict[str, List[str]]]:
+        """Load optional supplementary LTX catalogues (currently Jasna-LTX) with ETag cache.
+        Failures degrade gracefully to AVdb-only without aborting the main wash task."""
+        if not self._ltx_jasna_enabled:
+            return {}
         try:
-            approved = ltx_snapshot.approvals(self._snapshot_reviews)
-            client = self._build_avdb()
-            if not client or not self._ltx_store:
-                raise ValueError("missing AVdb or queue")
-            client.require_complete = True
-            dates = {}
-            if self._ltx_cutoff_date and self._ltx_emby_url and self._ltx_emby_api_key:
-                try:
-                    dates = fetch_emby_dates_by_path(self._ltx_emby_url, self._ltx_emby_api_key)
-                except Exception:
-                    logger.warning("[CloudAdultStrm] 快照无法获取 Emby 时间，回退到 NFO 或文件时间")
-            comparison = self._build_ltx_upgrader(avdb=client, emby_dates=dates)
-            comparison.dry_run = not submit or self._ltx_dry_run
-            comparison.cleanup_old_after_upgrade = False
-            comparison.dav = None
             try:
                 from app.runtime.settings import get_runtime_setting
                 proxies = get_runtime_setting("PROXY", None)
@@ -1347,72 +1243,16 @@ class CloudAdultStrm(_PluginBase):
                 proxies = None
             path = Path(self.get_data_path()) / "ltx_snapshot.db"
             with closing(sqlite3.connect(str(path), timeout=15)) as db:
-                report = ltx_snapshot.run_snapshot(db, comparison, proxies, approved=approved, submit=submit)
-            if report["source"] == "cached":
-                logger.warning("[CloudAdultStrm] 每日快照更新失败，沿用上次完整目录，仅供预演")
-            if submit:
-                batch = report["batch"]
-                count = len(batch["submitted"])
-                followup = bool(count and self._organize_enabled)
-                if followup:
-                    self._schedule_post_ltx_organize(count)
-                self._notify_snapshot_submission(batch, followup)
-                logger.info(f"[CloudAdultStrm] 已提交快照 {count} 部，需核对 {len(batch['review'])} 部")
-                if batch["review"]:
-                    logger.warning("[CloudAdultStrm] 快照未获成功回执，已停止本批，请核对下载器")
-            else:
-                logger.info(f"[CloudAdultStrm] 快照只读预演完成，JP {report['scanned']} 部，"
-                            f"额外候选 {report['extra']} 部，未提交下载")
-            return report
+                links, mode, updated = ltx_snapshot.fetch_extra_links(db, proxies=proxies)
+            linked = sum(1 for v in links.values() if v)
+            logger.info(
+                f"[CloudAdultStrm] Jasna-LTX 补充源已加载（{mode}，更新 {updated or '-'}）："
+                f"目录 {len(links)} 部，有效链接 {linked} 部"
+            )
+            return {"Jasna-LTX": links} if linked > 0 else {}
         except Exception as exc:
-            logger.error(f"[CloudAdultStrm] 快照任务未完成，请核对台账 ({type(exc).__name__})")
-            if submit:
-                self._send_notify("115成人STRM管家 · Jasna-LTX 洗版异常", "本次任务中断，请查看插件台账和下载器。")
-            raise RuntimeError(f"快照任务失败 ({type(exc).__name__})") from None
-        finally:
-            self._snapshot_lock.release()
-
-    def _snapshot_panel(self) -> Optional[dict]:
-        report = ltx_snapshot.last_report(Path(self.get_data_path()) / "ltx_snapshot.db")
-        if not report:
-            if self._snapshot_daily:
-                return {"component": "div", "text": f"Jasna-LTX · {self._snapshot_schedule_label()}"}
-            return None
-        counts = report["counts"]
-        cached = report["source"] == "cached"
-        mode = self._snapshot_schedule_label()
-        items = [
-            {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold"},
-             "text": f"Jasna-LTX · {mode}　{report['time']}"},
-            {"component": "div", "props": {"class": "d-flex flex-wrap ga-2 my-2"}, "content": [
-                self._stat_chip(f"JP {report['scanned']} 部"),
-                self._stat_chip(f"新增候选 {report['extra']}", "info"),
-                self._stat_chip(f"仅目录 {counts.get('no_link', 0)}"),
-                self._stat_chip(f"AVdb 已覆盖 {counts.get('avdb', 0)}"),
-            ]},
-            {"component": "div", "props": {"class": "text-caption"},
-             "text": f"来源 liqman/ltx-catalogue · 缓存时间 {report['updated']} · "
-                     f"目录 {report['catalogue']} 部，其中 {report['linked']} 部带链接。"
-                     "候选按链接格式统计。仅核对清单中的指定版本可正式提交，预演不下载。"},
-        ]
-        ready = report.get("ready") or []
-        if ready:
-            items.append({"component": "div", "props": {"class": "text-body-2 mt-2"},
-                          "text": f"清单匹配 {len(ready)} 部　" + "、".join(ready)})
-        batch = report.get("last_batch")
-        if batch:
-            items.append({"component": "div", "props": {"class": "text-body-2 mt-2"},
-                          "text": f"上次正式运行 {batch['time']} · 提交 {len(batch['submitted'])} 部 · "
-                                  f"需核对 {len(batch['review'])} 部　" + "、".join(batch["review"])})
-        for kind, label in (("censored", "有码"), ("old_crack", "老破解"), ("no_link", "等待链接")):
-            codes = [x["code"] for x in report["details"] if x["result"] == kind]
-            if codes:
-                items.append({"component": "div", "props": {"class": "text-body-2 mt-2"},
-                              "text": f"{label} {len(codes)} 部　" + "、".join(codes)})
-        if cached:
-            items.append({"component": "div", "text": "最近一次同步失败，以上结果使用上次缓存。"})
-        return {"component": "VCard", "props": {"class": "pa-4 my-3", "variant": "outlined"},
-                "content": items}
+            logger.warning(f"[CloudAdultStrm] Jasna-LTX 补充源拉取失败，本次仅使用 AVdb 主源 ({type(exc).__name__})")
+            return {}
 
     def run_ltx_upgrade_task(self) -> Optional[dict]:
         if not self._rules or not self._ltx_store or not self._index:
@@ -1435,6 +1275,7 @@ class CloudAdultStrm(_PluginBase):
                     )
                 except Exception as exc:
                     logger.warning(f"[CloudAdultStrm] 读取 Emby 入库时间失败，将回退到 NFO/文件时间：{exc}")
+            extra_sources = self._load_extra_ltx_sources()
             upgrader = LtxUpgrader(
                 rules=self._rules,
                 store=self._ltx_store,
@@ -1453,6 +1294,7 @@ class CloudAdultStrm(_PluginBase):
                 downloader=self._avdb_downloader,
                 batch_limit=self._ltx_batch_limit,
                 emby_dates=emby_dates,
+                extra_sources=extra_sources,
                 logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             )
             report = upgrader.run()
@@ -1945,39 +1787,17 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_enabled", "label": "开启定时 LTX 洗版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_dry_run", "label": "演练模式（不真推不真删）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "AVdb 洗版一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "立即洗版一次"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 15 * * *"}}]},
                                         ],
                                     },
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "class": "pb-0"}, "content": [
-                                                {"component": "VDivider", "props": {"class": "mb-3"}},
-                                                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": "Jasna-LTX 快照"},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_jasna_enabled", "label": "启用 Jasna-LTX 补充源"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 8, "class": "d-flex align-center"}, "content": [
+                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "AVdb 优先；未匹配到时自动从开源目录 liqman/ltx-catalogue 补位（仅接收唯一合规链接，共用同一轮洗版、失败拉黑与先立后破）。"},
                                             ]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "ltx_snapshot_daily", "label": "每日同步快照"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_now", "label": "立即预演一次"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                                                {"component": "VTextField", "props": {
-                                                    "model": "snapshot_time", "label": "快照开始时间", "type": "time",
-                                                    "step": 60, "hint": "按 MoviePilot 时区", "persistent-hint": True,
-                                                }},
-                                            ]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                                                {"component": "VTextField", "props": {
-                                                    "model": "snapshot_jitter_minutes", "label": "最大随机延迟",
-                                                    "type": "number", "min": 1, "max": MAX_SNAPSHOT_JITTER_MINUTES, "step": 1,
-                                                    "suffix": "分钟", "hint": "1～180 分钟，每天独立随机", "persistent-hint": True,
-                                                }},
-                                            ]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_enabled", "label": "启用快照洗版"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_submit", "label": "立即洗版一次"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_auto", "label": "同步后自动洗版"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "class": "pt-0"}, "content": [
-                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "预演仅展示结果，洗版仅下载已核对版本，沿用原有洗版设置。"},
-                                            ]},
-                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "snapshot_reviews", "label": "已核对版本清单", "rows": 3, "hint": "每行填写番号和链接 SHA-256，用空格分隔。", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "class": "py-0"}, "content": [{"component": "VDivider"}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址", "placeholder": "http://192.168.1.100:8000", "hint": "仅联动 AVdb 查询 LTX 源与推送下载", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_user", "label": "AVdb 账号"}}]},
@@ -2087,18 +1907,11 @@ class CloudAdultStrm(_PluginBase):
             "run_rebuild_index_now": False,
             "run_inspect_now": False,
             "run_ltx_now": False,
-            "snapshot_enabled": False,
-            "snapshot_auto": False,
-            "snapshot_reviews": "",
-            "run_snapshot_submit": False,
-            "run_snapshot_now": False,
-            "ltx_snapshot_daily": False,
+            "ltx_jasna_enabled": False,
             "ltx_cd2_check": False,
             "ltx_cd2_url": "",
             "ltx_cd2_token": "",
             "ltx_confirm_failed": "",
-            "snapshot_time": DEFAULT_SNAPSHOT_TIME,
-            "snapshot_jitter_minutes": DEFAULT_SNAPSHOT_JITTER_MINUTES,
         }
 
     @staticmethod
@@ -3188,11 +3001,6 @@ class CloudAdultStrm(_PluginBase):
                     ],
                 }
             )
-
-        if self._snapshot_daily or self._ltx_store:
-            panel = self._snapshot_panel()
-            if panel:
-                sections.append(panel)
 
         if not sections:
             return [

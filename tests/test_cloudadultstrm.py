@@ -2270,8 +2270,8 @@ class TestPluginV217Dashboard(unittest.TestCase):
             self.assertFalse(any("仅展示最近" in t for t in panel_body_texts))
 
 
-class TestSnapshotPreview(unittest.TestCase):
-    def test_refresh_validation_and_conditional_cache(self):
+class TestUnifiedMultiSourceLtx(unittest.TestCase):
+    def test_fetch_extra_links_validation_and_etag_cache(self):
         import io
         import sqlite3
         import urllib.error
@@ -2280,9 +2280,12 @@ class TestSnapshotPreview(unittest.TestCase):
 
         magnet = "magnet:?xt=urn:btih:" + "a" * 40
         ed = "ed2k://|file|demo|100|" + "b" * 32 + "|/"
-        self.assertEqual(snap.parse_snapshot(
-            ("\ufeffcode,links\nabc-1," + magnet + " | " + ed + "\nDEF-2,https://example.org\n").encode()),
-            {"ABC-1": 2, "DEF-2": 0})
+        self.assertEqual(
+            snap.parse_snapshot(
+                ("\ufeffcode,links\nabc-1," + magnet + " | " + ed + "\nDEF-2,https://example.org\n").encode()
+            ),
+            {"ABC-1": [magnet, ed], "DEF-2": []},
+        )
         for bad in (b"bad,data\n", b"code,links\nA,\na,\n", b"code,links\nX\n"):
             with self.assertRaises(ValueError):
                 snap.parse_snapshot(bad)
@@ -2300,330 +2303,222 @@ class TestSnapshotPreview(unittest.TestCase):
             self.addCleanup(db.close)
             op = opener.return_value.open
             op.return_value = Response(payload)
-            rows, state, _ = snap.refresh(db)
-            self.assertEqual((len(rows), rows["A-0"], state), (10000, 0, "updated"))
+            rows, state, _ = snap.fetch_extra_links(db)
+            self.assertEqual((len(rows), rows["A-0"], rows["A-1"], state), (10000, [], [magnet], "updated"))
+            # Abnormal catalogue drop falls back to cache
             op.return_value = Response(b"code,links\nA-1,\n")
-            self.assertEqual(snap.refresh(db)[:2], (rows, "cached"))
+            cached_rows, cached_state, _ = snap.fetch_extra_links(db)
+            self.assertEqual((cached_rows["A-1"], cached_state), ([magnet], "cached"))
             self.assertEqual(op.call_args[0][0].get_header("If-none-match"), '"v1"')
+            # HTTP 304 Not Modified returns cached links with 'unchanged'
             op.side_effect = urllib.error.HTTPError(snap.SOURCE, 304, "", {}, None)
-            self.assertEqual(snap.refresh(db)[:2], (rows, "unchanged"))
+            unchanged_rows, unchanged_state, _ = snap.fetch_extra_links(db)
+            self.assertEqual((unchanged_rows["A-1"], unchanged_state), ([magnet], "unchanged"))
+            # Subsequent update overwrites previously empty code
             op.side_effect = None
             op.return_value = Response(payload.replace(b"A-0,\n", f"A-0,{ed}\n".encode()))
-            self.assertEqual(snap.refresh(db)[0]["A-0"], 1)
-            self.assertNotIn("magnet:", "".join(db.iterdump()))
+            updated_rows, updated_state, _ = snap.fetch_extra_links(db)
+            self.assertEqual((updated_rows["A-0"], updated_state), ([ed], "updated"))
 
-    def test_snapshot_isolated_even_when_real_wash_enabled(self):
-        from unittest.mock import patch, Mock
-        from cloudadultstrm import ltx_snapshot as snap
-        from cloudadultstrm.ltx_upgrader import LtxUpgrader
-        with tempfile.TemporaryDirectory() as tmp:
-            lib = Path(tmp) / "JP"
-            lib.mkdir()
-            for name in ("AAA-101", "BBB-102-UC", "CCC-103-LTX", "DDD-104", "EEE-105",
-                         "FFF-106", "GGG-107", "HHH-108", "REBD-109"):
-                (lib / (name + ".strm")).write_text("local")
-            plugin = CloudAdultStrm()
-            plugin.get_data_path = lambda: Path(tmp)
-            cfg = dict(enabled=True, ltx_enabled=True, ltx_dry_run=False, ltx_snapshot_daily=True,
-                       local_library_root=tmp, zones=["JP"], cloud_staging_root="/stage",
-                       cloud_inbox_root="/in", local_inbox_root="/inbox", ltx_batch_limit=1)
-            plugin.init_plugin(cfg)
-            scheduled = {s["id"]: s["func"] for s in plugin.get_service()}
-            self.assertIn("CloudAdultStrm_ltx", scheduled)
-            self.assertEqual(scheduled["CloudAdultStrm_snapshot"], plugin.run_snapshot_preview)
-            fake = Mock()
-            fake.list_ltx_articles.return_value = {"DDD-00104": [{}]}
-            fake.list_ltx_downloaded_numbers.return_value = {"EEE-105"}
-            plugin._build_avdb = lambda: fake
-            cat = {k: 1 for k in ["AAA-101","BBB-102","CCC-103","DDD-104","EEE-105","GGG-107","REBD-109"]}
-            cat["FFF-106"] = 0
-            plugin._ltx_store.upsert(code="GGG-107", zone_name="JP", reason="censored", status="SUBMITTED", old_library_path=str(lib / "GGG-107.strm"))
-            before = plugin._ltx_store.summary_counts()
-            with patch.object(snap, "refresh", return_value=(cat,"updated","today")), \
-                 patch.object(snap, "save_report") as save, \
-                 patch.object(LtxUpgrader, "run", side_effect=AssertionError()), \
-                 patch.object(plugin._ltx_store,"upsert", side_effect=AssertionError()), \
-                 patch.object(plugin._index,"rebuild",side_effect=AssertionError()):
-                report = plugin.run_snapshot_preview()
-                save.assert_called_once()
-            self.assertEqual(report["extra"], 2)
-            self.assertEqual(report["counts"], dict(censored=1, old_crack=1, history=2,
-                             already_ltx=1, excluded=1, avdb=1, no_link=1, absent=1))
-            self.assertEqual(before,plugin._ltx_store.summary_counts())
-            fake.submit_download.assert_not_called()
-            self.assertEqual(len(list(lib.glob("*.strm"))),9)
-            with patch.object(snap, "last_report",return_value=report):
-                panel = str(plugin._snapshot_panel())
-                self.assertIn("AAA-101", panel)
-                self.assertNotIn("CCC-103", panel)
-            plugin.init_plugin(dict(cfg,ltx_snapshot_daily=False))
-            self.assertNotIn("CloudAdultStrm_snapshot", [s["id"] for s in plugin.get_service()])
-
-    def test_snapshot_fails_closed_on_incomplete_avdb(self):
-        from cloudadultstrm.avdb_client import AVdbClient
-        from unittest.mock import patch
-        client = AVdbClient("http://localhost")
-        client.require_complete = True
-        with patch.object(client, "discover_ltx_sources", return_value=(["ltx"], [])), \
-             patch.object(client, "_request_json", side_effect=[OSError("offline"), {"data": []}]):
-            with self.assertRaises(OSError):
-                client.list_ltx_articles()
-
-
-class TestReviewedSnapshots(unittest.TestCase):
-    def setUp(self):
-        import sqlite3
+    def test_unified_avdb_priority_jasna_fallback_ambiguity_and_notify(self):
         from unittest.mock import Mock
-        from cloudadultstrm import ltx_snapshot as snap
         from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
-        self.snap = snap
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        self.db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self.client = Mock()
-        self.client.list_ltx_articles.return_value = {"OTHER-001": [{}]}
-        self.client.list_ltx_downloaded_numbers.return_value = set()
-        self.store = LtxUpgradeStore(self.root / "queue.db")
-        rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP",
-                        str(self.root), str(self.root), "JP")
-        self.up = LtxUpgrader(rules=[rule], store=self.store, index=InodeIndex(self.root / "idx.db"),
-                              avdb=self.client, dry_run=False, batch_limit=2)
-        self.links = {}
-        self.approved = {}
-        for i, code in enumerate(["AAA-101", "BBB-102", "CCC-103"]):
-            (self.root / (code + ".strm")).write_text("local")
-            link = f"ed2k://|file|{code}.mp4|100|{str(i+1)*32}|/"
-            self.links[code] = [link]
-            self.approved[code] = snap.digest(link)
 
-    def compare(self, submit=False, mode="updated"):
-        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib"
+            lib.mkdir()
+            for code in ("AVDB-101", "JAS-202", "AMB-303"):
+                (lib / f"{code}.strm").write_text("local", encoding="utf-8")
+            rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP", str(lib), "/115media/JP", "JP")
+            store = LtxUpgradeStore(root / "ltx.db")
+            idx = InodeIndex(root / "idx.db")
 
-        def refresh(db, proxies, links=None):
-            if links is not None:
-                links.update(self.links)
-            return {c:len(v) for c,v in self.links.items()}, mode, "today"
+            avdb_mag = "magnet:?xt=urn:btih:" + "1" * 40
+            jas_ed = "ed2k://|file|JAS-202.mp4|100|" + "2" * 32 + "|/"
+            amb1 = "ed2k://|file|AMB-303a.mp4|100|" + "3" * 32 + "|/"
+            amb2 = "ed2k://|file|AMB-303b.mp4|100|" + "4" * 32 + "|/"
 
-        with patch.object(self.snap, "refresh", side_effect=refresh):
-            return self.snap.run_snapshot(self.db, self.up, approved=self.approved, submit=submit)
+            avdb = Mock()
+            avdb.list_ltx_articles.return_value = {
+                "AVDB-101": [{"tid": 88, "title": "AVDB-101 LTX", "magnet": avdb_mag}]
+            }
+            avdb.list_ltx_downloaded_numbers.return_value = set()
 
-    def test_review_plan_never_posts_on_preview_or_drift(self):
-        self.assertEqual(len(self.compare()["ready"]), 3)
-        self.client.submit_snapshot.assert_not_called()
-        self.links["AAA-101"] = self.links["AAA-101"] * 2
-        self.links["BBB-102"] = [self.links["BBB-102"][0].replace("|100|", "|200|")]
-        self.client.list_ltx_articles.return_value = {"ALIAS-123": [{"magnet": self.links["CCC-103"][0]}]}
-        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], [])
-        self.client.submit_snapshot.assert_not_called()
+            extra = {
+                "Jasna-LTX": {
+                    "AVDB-101": [jas_ed],  # Must lose to AVdb!
+                    "JAS-202": [jas_ed],   # Fallback hit!
+                    "AMB-303": [amb1, amb2],  # Ambiguous -> skipped!
+                }
+            }
+            upgrader = LtxUpgrader(
+                rules=[rule],
+                store=store,
+                index=idx,
+                avdb=avdb,
+                dry_run=False,
+                batch_limit=10,
+                extra_sources=extra,
+            )
+            rep = upgrader.run()
+            self.assertEqual(rep.submitted, 2)
+            avdb.submit_download.assert_called_once_with(tid=88, downloader="clouddrive", save_path="/staging/JP")
+            avdb.submit_snapshot.assert_called_once_with(
+                code="JAS-202", link=jas_ed, downloader="clouddrive", save_path="/staging/JP"
+            )
+            self.assertEqual(store.get("AVDB-101")["status"], "SUBMITTED")
+            self.assertEqual(store.get("JAS-202")["status"], "SUBMITTED")
+            self.assertEqual(store.get("JAS-202")["resource_id"], "ed2k:" + "2" * 32)
+            self.assertIsNone(store.get("AMB-303"))
 
-    def test_snapshot_live_batch_idempotent_and_version_pinned(self):
-        result = self.compare(submit=True)
-        self.assertEqual(result["batch"]["submitted"], ["AAA-101","BBB-102"])
-        self.assertEqual(self.store.get("AAA-101")["status"], "SUBMITTED")
-        self.assertEqual(self.store.get("AAA-101")["old_library_path"],str(self.root / "AAA-101.strm"))
-        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], ["CCC-103"])
-        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], [])
-        self.assertEqual(self.client.submit_snapshot.call_count,3)
-        self.assertEqual(len(list(self.root.glob("*.strm"))),3)
-        self.assertNotIn("ed2k://", "".join(self.db.iterdump()))
+            # Unified notification tags Jasna-LTX without polluting AVdb entries
+            _, text, _ = CloudAdultStrm._format_ltx_report_notify(
+                rep, dry_run=False, scheduled_followup=True, delays=(120.0,)
+            )
+            self.assertIn("JAS-202", text)
+            self.assertIn("· Jasna-LTX", text)
+            self.assertNotIn("AVDB-101｜未知\n   发行 未知 · 有码 → LTX · AVdb", text)
 
-    def test_snapshot_unclear_receipt_stops_batch_and_replay(self):
-        self.client.submit_snapshot.side_effect = TimeoutError
-        result = self.compare(submit=True)
-        self.assertEqual(result["batch"]["review"], ["AAA-101"])
-        self.assertEqual(self.store.get("AAA-101")["status"],"REVIEW")
-        self.assertEqual(self.client.submit_snapshot.call_count,1)
-        self.assertEqual(self.compare()["ready"], ["BBB-102","CCC-103"])
-
-    def test_snapshot_dry_stale_and_empty_block_writes(self):
-        with self.assertRaises(ValueError):
-            self.compare(submit=True,mode="cached")
-        self.up.dry_run = True
-        with self.assertRaises(ValueError):
-            self.compare(submit=True)
-        self.up.dry_run = False
-        self.approved.clear()
-        with self.assertRaises(ValueError):
-            self.compare(submit=True)
-        self.client.submit_snapshot.assert_not_called()
-        self.assertFalse(self.store.get("AAA-101"))
-
-    def test_snapshot_raw_receipt_and_approval_syntax(self):
-        from cloudadultstrm.avdb_client import AVdbClient, AVdbError
-        from unittest.mock import Mock
-        raw = self.links["AAA-101"][0]
-        line = "aaa-101 " + self.approved["AAA-101"]
-        self.assertEqual(self.snap.approvals(line)["AAA-101"],self.snap.digest(raw))
-        for text in [line + "\n" + line, "AAA-101", "AAA-101 bad"]:
-            with self.assertRaises(ValueError):
-                self.snap.approvals(text)
-        a = AVdbClient("http://localhost")
-        for response in ({"code":1}, {}, {"code":False}, {"code":0,"success":False}, {"code":0,"data":False}):
-            a._request_json = Mock(return_value=response)
-            with self.assertRaises(AVdbError):
-                a.submit_snapshot("AAA-101",raw,"clouddrive","/JP")
-        a._request_json = Mock(return_value={"code":0})
-        a.submit_snapshot("AAA-101",raw,"clouddrive","/JP")
-        args, kw = a._request_json.call_args
-        self.assertEqual(args, ("POST","/api/v1/articles/download/raw/manul"))
-        self.assertFalse(kw["retry_auth"])
-        self.assertNotIn("movie_id",kw["body"])
-        self.assertEqual(kw["body"]["save_path"],"/JP")
-
-    def test_failed_link_is_blocked_but_reviewed_replacement_can_submit(self):
-        report = self.compare(submit=True)
-        code = report["batch"]["submitted"][0]
-        original = self.links[code][0]
-        identity = self.snap.file_id(original)
-        row = self.store.get(code)
-        self.assertFalse(self.store.mark_download_failed(code, identity, "wrong timestamp"))
-        self.assertTrue(self.store.mark_download_failed(code, identity, row["submitted_at"]))
-        self.assertFalse(self.store.mark_download_failed(code, identity, row["submitted_at"]))
-        self.assertEqual(self.store.get(code)["status"], "DOWNLOAD_FAILED")
-        self.assertNotIn(code, self.compare()["ready"])
-        alias = original.replace(".mp4", "-alternate.mp4")
-        self.links[code] = [alias]
-        self.approved[code] = self.snap.digest(alias)
-        self.assertNotIn(code, self.compare()["ready"])
-        replacement = "ed2k://|file|replacement.mp4|100|" + "f" * 32 + "|/"
-        self.links[code] = [original, replacement]
-        self.assertNotIn(code, self.compare()["ready"])
-        self.approved[code] = self.snap.digest(replacement)
-        self.assertIn(code, self.compare()["ready"])
-        self.assertIn(code, self.compare(submit=True)["batch"]["submitted"])
-        self.assertEqual(self.store.get(code)["resource_id"], self.snap.file_id(replacement))
-        self.assertEqual(self.store.failed_download_ids(), {identity})
-
-    def test_offline_monitor_matches_resource_and_notifies_once(self):
+    def test_failed_link_blacklist_replacement_and_cd2_monitor(self):
         from datetime import datetime
         from unittest.mock import Mock
-        from cloudadultstrm.offline_download import download_failed
-        plugin = CloudAdultStrm()
-        plugin.get_data_path = lambda: self.root
-        plugin._ltx_store = self.store
-        plugin._rules = self.up.rules
-        plugin._send_notify = Mock()
-        code = self.compare(submit=True)["batch"]["submitted"][0]
-        row = self.store.get(code)
-        identity = row["resource_id"]
-        ts = datetime.fromisoformat(row["submitted_at"]).timestamp()
-        client = Mock()
-        plugin._build_offline_client = Mock(return_value=client)
-        client.list_by_path.return_value = {identity: [(ts - 100, 3), (ts, 1)]}
-        self.assertFalse(download_failed(client.list_by_path.return_value, identity, row["submitted_at"]))
-        plugin.run_ltx_download_check()
-        self.assertEqual(self.store.get(code)["status"], "SUBMITTED")
-        plugin._send_notify.assert_not_called()
-        client.list_by_path.return_value = {identity: [(ts, 3)]}
-        plugin.run_ltx_download_check()
-        plugin.run_ltx_download_check()
-        self.assertEqual(self.store.get(code)["status"], "DOWNLOAD_FAILED")
-        plugin._send_notify.assert_called_once()
-        self.assertIn(code, plugin._send_notify.call_args.args[1])
+        from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
+        from cloudadultstrm.offline_download import download_failed, resource_identity
 
-    def test_snapshot_live_result_sends_report_but_preview_is_quiet(self):
-        from unittest.mock import Mock, patch
-        plugin = CloudAdultStrm()
-        plugin.get_data_path = lambda: self.root
-        plugin._build_avdb = Mock(return_value=self.client)
-        plugin._build_ltx_upgrader = Mock(return_value=self.up)
-        plugin._ltx_store = self.store
-        plugin._send_notify = Mock()
-        result = {"source": "updated", "scanned": 3, "extra": 3,
-                  "batch": {"submitted": ["AAA-101"], "review": ["BBB-102"]}}
-        with patch.object(self.snap, "run_snapshot", return_value=result):
-            plugin._snapshot_task(submit=False)
-            plugin._send_notify.assert_not_called()
-            plugin._snapshot_task(submit=True)
-        plugin._send_notify.assert_called_once()
-        title, body = plugin._send_notify.call_args.args
-        self.assertIn("Jasna-LTX 洗版报告", title)
-        self.assertIn("AVdb 已受理 1 部", body)
-        self.assertIn("BBB-102", body)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib"
+            lib.mkdir()
+            (lib / "ROYD-294.strm").write_text("local", encoding="utf-8")
+            rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP", str(lib), "/115media/JP", "JP")
+            store = LtxUpgradeStore(root / "ltx.db")
+            idx = InodeIndex(root / "idx.db")
+            avdb = Mock()
+            avdb.list_ltx_articles.return_value = {}
+            avdb.list_ltx_downloaded_numbers.return_value = set()
 
-    def test_daily_snapshot_schedule_and_form(self):
+            bad_ed = "ed2k://|file|ROYD-294.mp4|100|" + "a" * 32 + "|/"
+            good_ed = "ed2k://|file|ROYD-294-v2.mp4|200|" + "f" * 32 + "|/"
+
+            # 1) Submit initial Jasna-LTX link
+            up1 = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=avdb, dry_run=False,
+                batch_limit=5, extra_sources={"Jasna-LTX": {"ROYD-294": [bad_ed]}},
+            )
+            self.assertEqual(up1.run().submitted, 1)
+            row = store.get("ROYD-294")
+            ident_bad = resource_identity(bad_ed)
+            self.assertEqual(row["resource_id"], ident_bad)
+
+            # 2) CD2 offline monitor detects failure and notifies exactly once
+            plugin = CloudAdultStrm()
+            plugin.get_data_path = lambda: root
+            plugin._ltx_store = store
+            plugin._rules = [rule]
+            plugin._send_notify = Mock()
+            ts = datetime.fromisoformat(row["submitted_at"]).timestamp()
+            cd2 = Mock()
+            plugin._build_offline_client = Mock(return_value=cd2)
+            cd2.list_by_path.return_value = {ident_bad: [(ts - 100, 3), (ts, 1)]}
+            self.assertFalse(download_failed(cd2.list_by_path.return_value, ident_bad, row["submitted_at"]))
+            plugin.run_ltx_download_check()
+            self.assertEqual(store.get("ROYD-294")["status"], "SUBMITTED")
+            cd2.list_by_path.return_value = {ident_bad: [(ts, 3)]}
+            plugin.run_ltx_download_check()
+            plugin.run_ltx_download_check()
+            self.assertEqual(store.get("ROYD-294")["status"], "DOWNLOAD_FAILED")
+            plugin._send_notify.assert_called_once()
+            self.assertIn("ROYD-294", plugin._send_notify.call_args.args[1])
+
+            # 3) Same failed link (even with renamed alias) is excluded; new link succeeds!
+            alias_bad = bad_ed.replace("ROYD-294.mp4", "ROYD-294-alias.mp4")
+            up2 = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=avdb, dry_run=False,
+                batch_limit=5, extra_sources={"Jasna-LTX": {"ROYD-294": [alias_bad]}},
+            )
+            self.assertEqual(up2.run().submitted, 0)
+
+            up3 = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=avdb, dry_run=False,
+                batch_limit=5, extra_sources={"Jasna-LTX": {"ROYD-294": [bad_ed, good_ed]}},
+            )
+            self.assertEqual(up3.run().submitted, 1)
+            self.assertEqual(store.get("ROYD-294")["resource_id"], resource_identity(good_ed))
+            self.assertEqual(store.failed_download_ids(), {ident_bad})
+
+    def test_unclear_raw_receipt_marks_review_and_avdb_client_validation(self):
+        from unittest.mock import Mock
+        from cloudadultstrm.avdb_client import AVdbClient, AVdbError
+        from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
+
+        raw = "ed2k://|file|AAA-101.mp4|100|" + "c" * 32 + "|/"
+        a = AVdbClient("http://localhost")
+        for response in ({"code": 1}, {}, {"code": False}, {"code": 0, "success": False}, {"code": 0, "data": False}):
+            a._request_json = Mock(return_value=response)
+            with self.assertRaises(AVdbError):
+                a.submit_snapshot("AAA-101", raw, "clouddrive", "/JP")
+        a._request_json = Mock(return_value={"code": 0})
+        a.submit_snapshot("AAA-101", raw, "clouddrive", "/JP")
+        args, kw = a._request_json.call_args
+        self.assertEqual(args, ("POST", "/api/v1/articles/download/raw/manul"))
+        self.assertFalse(kw["retry_auth"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib"
+            lib.mkdir()
+            (lib / "AAA-101.strm").write_text("local", encoding="utf-8")
+            rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP", str(lib), "/115media/JP", "JP")
+            store = LtxUpgradeStore(root / "ltx.db")
+            avdb = Mock()
+            avdb.list_ltx_articles.return_value = {}
+            avdb.list_ltx_downloaded_numbers.return_value = set()
+            avdb.submit_snapshot.side_effect = TimeoutError("lost receipt")
+            up = LtxUpgrader(
+                rules=[rule], store=store, index=InodeIndex(root / "idx.db"), avdb=avdb,
+                dry_run=False, batch_limit=5, extra_sources={"Jasna-LTX": {"AAA-101": [raw]}},
+            )
+            rep = up.run()
+            self.assertEqual(rep.errors, 1)
+            self.assertEqual(store.get("AAA-101")["status"], "REVIEW")
+            # Next run does NOT blindly retry REVIEW raw submission
+            rep2 = up.run()
+            self.assertEqual(rep2.submitted, 0)
+            self.assertEqual(avdb.submit_snapshot.call_count, 1)
+
+    def test_unified_form_scheduler_migration_and_graceful_degrade(self):
         from unittest.mock import patch
-        plugin = CloudAdultStrm()
-        plugin.get_data_path = lambda: self.root
-        cfg = dict(enabled=True, ltx_snapshot_daily=True, ltx_enabled=True)
-        plugin.init_plugin(cfg)
-        form, defaults = plugin.get_form()
-        self.assertEqual(defaults["snapshot_time"], "11:00")
-        self.assertEqual(defaults["snapshot_jitter_minutes"], 30)
-        self.assertNotIn("每日 11 点", str(form))
-        for field in ("snapshot_time", "snapshot_jitter_minutes"):
-            self.assertIn(field, str(form))
-        for override, expected, window in (
-            ({}, (11, 0, 1800), "11:00～11:30"),
-            (dict(snapshot_time="23:50", snapshot_jitter_minutes="20"), (23, 50, 1200), "23:50～次日 00:10"),
-            (dict(snapshot_time="00:00", snapshot_jitter_minutes=1), (0, 0, 60), "00:00～00:01"),
-            (dict(snapshot_time="8:05", snapshot_jitter_minutes=180), (8, 5, 10800), "08:05～11:05"),
-        ):
-            with self.subTest(override=override), patch("cloudadultstrm.CronTrigger") as cron:
-                plugin.init_plugin(dict(cfg, **override))
-                services = {s["id"]: s for s in plugin.get_service()}
-                cron.from_crontab.assert_called_once_with("30 15 * * *")
-                hour, minute, seconds = expected
-                cron.assert_called_once_with(hour=hour, minute=minute, jitter=seconds)
-                self.assertIs(services["CloudAdultStrm_snapshot"]["trigger"], cron.return_value)
-                self.assertIn(window, str(plugin._snapshot_panel()))
-                self.assertIn("只读预演", str(plugin._snapshot_panel()))
+        from cloudadultstrm import ltx_snapshot as snap
 
-    def test_invalid_schedule_only_pauses_daily_snapshot(self):
-        from unittest.mock import Mock
-        plugin = CloudAdultStrm()
-        plugin.get_data_path = lambda: self.root
-        plugin._snapshot_task = Mock()
-        cfg = dict(enabled=True, ltx_enabled=True, ltx_dry_run=False, ltx_snapshot_daily=True,
-                   snapshot_enabled=True, snapshot_auto=True, snapshot_reviews="AAA-101 " + self.approved["AAA-101"])
-        for field, values in (("snapshot_time", ("24:00", "12:60", "0 11 * * *", "", None)),
-                              ("snapshot_jitter_minutes", (0, -1, 181, "2.5", "", None, True))):
-            for value in values:
-                with self.subTest(field=field, value=value):
-                    plugin.init_plugin(dict(cfg, **{field: value}))
-                    self.assertEqual([s["id"] for s in plugin.get_service()], ["CloudAdultStrm_ltx"])
-                    self.assertIn("暂停", str(plugin._snapshot_panel()))
-                    plugin.run_snapshot_daily()
-                    plugin._snapshot_task.assert_not_called()
-        plugin.run_snapshot_preview()
-        plugin._snapshot_task.assert_called_once_with(submit=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.get_data_path = lambda: Path(tmp)
+            # Legacy v2.3.x auto-snapshot config migrates seamlessly to ltx_jasna_enabled=True
+            plugin.init_plugin({
+                "enabled": True,
+                "ltx_enabled": True,
+                "ltx_cd2_check": True,
+                "snapshot_enabled": True,
+                "snapshot_auto": True,
+            })
+            self.assertTrue(plugin._ltx_jasna_enabled)
+            svc_ids = [s["id"] for s in plugin.get_service()]
+            self.assertIn("CloudAdultStrm_ltx", svc_ids)
+            self.assertIn("CloudAdultStrm_ltx_download_status", svc_ids)
+            self.assertNotIn("CloudAdultStrm_snapshot", svc_ids)
 
-    def test_snapshot_switch_is_independent_and_opt_in(self):
-        from unittest.mock import Mock
-        plugin = CloudAdultStrm()
-        plugin.get_data_path = lambda:self.root
-        plugin._snapshot_task = Mock()
-        cfg = dict(enabled=True, ltx_enabled=True, ltx_dry_run=False)
-        plugin.init_plugin(cfg)
-        plugin.run_snapshot_submit()
-        plugin._snapshot_task.assert_not_called()
-        plugin.init_plugin(dict(cfg,snapshot_enabled=True,ltx_dry_run=True))
-        plugin.run_snapshot_submit()
-        plugin._snapshot_task.assert_not_called()
-        plugin.init_plugin(dict(cfg,snapshot_enabled=True,ltx_snapshot_daily=True))
-        for svc in plugin.get_service():
-            self.assertNotEqual(svc["func"],plugin.run_snapshot_submit)
-        plugin.run_snapshot_submit()
-        plugin._snapshot_task.assert_called_once_with(submit=True)
-        plugin._snapshot_task.reset_mock()
-        cfg.update(snapshot_auto=True, snapshot_enabled=True, ltx_snapshot_daily=True,
-                   snapshot_reviews="AAA-101 " + self.approved["AAA-101"])
-        plugin.init_plugin(cfg)
-        scheduled = {s["id"]: s["func"] for s in plugin.get_service()}
-        self.assertEqual(scheduled["CloudAdultStrm_snapshot"], plugin.run_snapshot_daily)
-        plugin.run_snapshot_preview()
-        plugin._snapshot_task.assert_called_once_with(submit=False)
-        plugin._snapshot_task.reset_mock()
-        self.assertIn("11:00～11:30 随机执行 · 按清单自动提交", str(plugin._snapshot_panel()))
-        scheduled["CloudAdultStrm_snapshot"]()
-        plugin._snapshot_task.assert_called_once_with(submit=True)
-        plugin._snapshot_task.reset_mock()
-        plugin.init_plugin(dict(cfg, snapshot_auto=False))
-        scheduled["CloudAdultStrm_snapshot"]()
-        plugin._snapshot_task.assert_called_once_with(submit=False)
+            form, defaults = plugin.get_form()
+            form_str = str(form)
+            self.assertIn("ltx_jasna_enabled", form_str)
+            self.assertFalse(defaults["ltx_jasna_enabled"])
+            for removed in ("snapshot_reviews", "snapshot_time", "run_snapshot_submit", "run_snapshot_now"):
+                self.assertNotIn(removed, form_str)
+                self.assertNotIn(removed, defaults)
+
+            # Graceful degrade: if Jasna-LTX fetch fails, _load_extra_ltx_sources returns {} without raising
+            with patch.object(snap, "fetch_extra_links", side_effect=OSError("github down")):
+                self.assertEqual(plugin._load_extra_ltx_sources(), {})
 
 
 if __name__ == "__main__":
