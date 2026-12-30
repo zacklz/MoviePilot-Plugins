@@ -2367,5 +2367,142 @@ class TestSnapshotPreview(unittest.TestCase):
                 client.list_ltx_articles()
 
 
+class TestReviewedSnapshots(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        from unittest.mock import Mock
+        from cloudadultstrm import ltx_snapshot as snap
+        from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
+        self.snap = snap
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.client = Mock()
+        self.client.list_ltx_articles.return_value = {"OTHER-001": [{}]}
+        self.client.list_ltx_downloaded_numbers.return_value = set()
+        self.store = LtxUpgradeStore(self.root / "queue.db")
+        rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP",
+                        str(self.root), str(self.root), "JP")
+        self.up = LtxUpgrader(rules=[rule], store=self.store, index=InodeIndex(self.root / "idx.db"),
+                              avdb=self.client, dry_run=False, batch_limit=2)
+        self.links = {}
+        self.approved = {}
+        for i, code in enumerate(["AAA-101", "BBB-102", "CCC-103"]):
+            (self.root / (code + ".strm")).write_text("local")
+            link = f"ed2k://|file|{code}.mp4|100|{str(i+1)*32}|/"
+            self.links[code] = [link]
+            self.approved[code] = snap.digest(link)
+
+    def compare(self, submit=False, mode="updated"):
+        from unittest.mock import patch
+
+        def refresh(db, proxies, links=None):
+            if links is not None:
+                links.update(self.links)
+            return {c:len(v) for c,v in self.links.items()}, mode, "today"
+
+        with patch.object(self.snap, "refresh", side_effect=refresh):
+            return self.snap.run_snapshot(self.db, self.up, approved=self.approved, submit=submit)
+
+    def test_review_plan_never_posts_on_preview_or_drift(self):
+        self.assertEqual(len(self.compare()["ready"]), 3)
+        self.client.submit_snapshot.assert_not_called()
+        self.links["AAA-101"] = self.links["AAA-101"] * 2
+        self.links["BBB-102"] = [self.links["BBB-102"][0].replace("|100|", "|200|")]
+        self.client.list_ltx_articles.return_value = {"ALIAS-123": [{"magnet": self.links["CCC-103"][0]}]}
+        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], [])
+        self.client.submit_snapshot.assert_not_called()
+
+    def test_snapshot_live_batch_idempotent_and_version_pinned(self):
+        result = self.compare(submit=True)
+        self.assertEqual(result["batch"]["submitted"], ["AAA-101","BBB-102"])
+        self.assertEqual(self.store.get("AAA-101")["status"], "SUBMITTED")
+        self.assertEqual(self.store.get("AAA-101")["old_library_path"],str(self.root / "AAA-101.strm"))
+        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], ["CCC-103"])
+        self.assertEqual(self.compare(submit=True)["batch"]["submitted"], [])
+        self.assertEqual(self.client.submit_snapshot.call_count,3)
+        self.assertEqual(len(list(self.root.glob("*.strm"))),3)
+        self.assertNotIn("ed2k://", "".join(self.db.iterdump()))
+
+    def test_snapshot_unclear_receipt_stops_batch_and_replay(self):
+        self.client.submit_snapshot.side_effect = TimeoutError
+        result = self.compare(submit=True)
+        self.assertEqual(result["batch"]["review"], ["AAA-101"])
+        self.assertEqual(self.store.get("AAA-101")["status"],"REVIEW")
+        self.assertEqual(self.client.submit_snapshot.call_count,1)
+        self.assertEqual(self.compare()["ready"], ["BBB-102","CCC-103"])
+
+    def test_snapshot_dry_stale_and_empty_block_writes(self):
+        with self.assertRaises(ValueError):
+            self.compare(submit=True,mode="cached")
+        self.up.dry_run = True
+        with self.assertRaises(ValueError):
+            self.compare(submit=True)
+        self.up.dry_run = False
+        self.approved.clear()
+        with self.assertRaises(ValueError):
+            self.compare(submit=True)
+        self.client.submit_snapshot.assert_not_called()
+        self.assertFalse(self.store.get("AAA-101"))
+
+    def test_snapshot_raw_receipt_and_approval_syntax(self):
+        from cloudadultstrm.avdb_client import AVdbClient, AVdbError
+        from unittest.mock import Mock
+        raw = self.links["AAA-101"][0]
+        line = "aaa-101 " + self.approved["AAA-101"]
+        self.assertEqual(self.snap.approvals(line)["AAA-101"],self.snap.digest(raw))
+        for text in [line + "\n" + line, "AAA-101", "AAA-101 bad"]:
+            with self.assertRaises(ValueError):
+                self.snap.approvals(text)
+        a = AVdbClient("http://localhost")
+        for response in ({"code":1}, {}, {"code":False}, {"code":0,"success":False}, {"code":0,"data":False}):
+            a._request_json = Mock(return_value=response)
+            with self.assertRaises(AVdbError):
+                a.submit_snapshot("AAA-101",raw,"clouddrive","/JP")
+        a._request_json = Mock(return_value={"code":0})
+        a.submit_snapshot("AAA-101",raw,"clouddrive","/JP")
+        args, kw = a._request_json.call_args
+        self.assertEqual(args, ("POST","/api/v1/articles/download/raw/manul"))
+        self.assertFalse(kw["retry_auth"])
+        self.assertNotIn("movie_id",kw["body"])
+        self.assertEqual(kw["body"]["save_path"],"/JP")
+
+    def test_snapshot_switch_is_independent_and_opt_in(self):
+        from unittest.mock import Mock
+        plugin = CloudAdultStrm()
+        plugin.get_data_path = lambda:self.root
+        plugin._snapshot_task = Mock()
+        cfg = dict(enabled=True, ltx_enabled=True, ltx_dry_run=False)
+        plugin.init_plugin(cfg)
+        plugin.run_snapshot_submit()
+        plugin._snapshot_task.assert_not_called()
+        plugin.init_plugin(dict(cfg,snapshot_enabled=True,ltx_dry_run=True))
+        plugin.run_snapshot_submit()
+        plugin._snapshot_task.assert_not_called()
+        plugin.init_plugin(dict(cfg,snapshot_enabled=True,ltx_snapshot_daily=True))
+        for svc in plugin.get_service():
+            self.assertNotEqual(svc["func"],plugin.run_snapshot_submit)
+        plugin.run_snapshot_submit()
+        plugin._snapshot_task.assert_called_once_with(submit=True)
+        plugin._snapshot_task.reset_mock()
+        cfg.update(snapshot_auto=True, snapshot_enabled=True, ltx_snapshot_daily=True,
+                   snapshot_reviews="AAA-101 " + self.approved["AAA-101"])
+        plugin.init_plugin(cfg)
+        scheduled = {s["id"]: s["func"] for s in plugin.get_service()}
+        self.assertEqual(scheduled["CloudAdultStrm_snapshot"], plugin.run_snapshot_daily)
+        plugin.run_snapshot_preview()
+        plugin._snapshot_task.assert_called_once_with(submit=False)
+        plugin._snapshot_task.reset_mock()
+        scheduled["CloudAdultStrm_snapshot"]()
+        plugin._snapshot_task.assert_called_once_with(submit=True)
+        plugin._snapshot_task.reset_mock()
+        plugin.init_plugin(dict(cfg, snapshot_auto=False))
+        scheduled["CloudAdultStrm_snapshot"]()
+        plugin._snapshot_task.assert_called_once_with(submit=False)
+
+
 if __name__ == "__main__":
     unittest.main()

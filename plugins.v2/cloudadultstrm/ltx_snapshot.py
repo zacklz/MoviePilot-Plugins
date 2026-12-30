@@ -1,7 +1,9 @@
-"""Read-only JP catalogue comparison. Never add snapshot rows to the AVdb queue."""
+"""JP catalogue preview and separately authorized, version-pinned submissions."""
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import io
 import json
 import re
@@ -13,6 +15,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from .inode_index import derive_cloud_media_root, parse_cloud_path_from_strm
 from .ltx_upgrader import classify_movie_version
 
 SOURCE = "https://raw.githubusercontent.com/liqman/ltx-catalogue/main/data/ltx_catalogue.csv"
@@ -30,8 +33,8 @@ def valid_link(text):
     return any(BTIH.fullmatch(x) for x in query.get("xt", []))
 
 
-def parse_snapshot(data):
-    # Do not retain URLs, titles or third-party filenames, even in the cache.
+def parse_snapshot(data, links=None):
+    # URLs stay in memory for a single review. Only counts enter the cache.
     reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
     if not {"code", "links"}.issubset(reader.fieldnames or []):
         raise ValueError("unexpected snapshot header")
@@ -42,18 +45,21 @@ def parse_snapshot(data):
         code = row["code"].strip().upper()
         if not code or len(code) > 100 or code in rows:
             raise ValueError("invalid or duplicate code")
-        rows[code] = sum(valid_link(item.strip()) for item in row["links"].split(" | "))
+        valid = [v.strip() for v in row["links"].split(" | ") if valid_link(v.strip())]
+        rows[code] = len(valid)
+        if links is not None:
+            links[code] = valid
     return rows
 
 
-def refresh(db, proxies=None):
+def refresh(db, proxies=None, links=None):
     """Atomic replacement, including changes to previously empty links."""
     db.execute("CREATE TABLE IF NOT EXISTS catalogue(code TEXT PRIMARY KEY, links INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     meta = dict(db.execute("SELECT key,value FROM metadata WHERE key='etag'"))
     old, linked = db.execute("SELECT count(*),count(nullif(links,0)) FROM catalogue").fetchone()
     headers = {}
-    if old and meta.get("etag"):
+    if links is None and old and meta.get("etag"):
         headers["If-None-Match"] = meta["etag"]
     mode = "updated"
     try:
@@ -66,7 +72,7 @@ def refresh(db, proxies=None):
             if len(data) > LIMIT or (size and int(size) != len(data)):
                 raise ValueError("incomplete or oversized snapshot")
             etag = resp.headers.get("ETag", "")
-        rows = parse_snapshot(data)
+        rows = parse_snapshot(data, links)
         if len(rows) < max(10000, old * .90) or sum(bool(n) for n in rows.values()) < max(1000, linked * .90):
             raise ValueError("abnormal catalogue size or link coverage")
         with db:
@@ -160,13 +166,161 @@ def last_report(path):
         db.close()
 
 
-def run_preview(db, upgrader, proxies=None):
-    catalogue, mode, updated = refresh(db, proxies)
+def run_preview(db, upgrader, proxies=None, *, approved=None):
+    return run_snapshot(db, upgrader, proxies, approved=approved, submit=False)
+
+
+def run_snapshot(db, upgrader, proxies=None, *, approved, submit):
+    if submit and (upgrader.dry_run or not approved):
+        raise ValueError("live run requires an explicit list and non-preview mode")
+    links = {} if approved else None
+    catalogue, mode, updated = refresh(db, proxies, links) if approved else refresh(db, proxies)
+    if submit and mode != "updated":
+        raise ValueError("fresh snapshot required")
     client = upgrader.avdb
     keywords = upgrader.ltx_search_kw
     articles = client.list_ltx_articles(ltx_keywords=keywords)
     downloaded = client.list_ltx_downloaded_numbers(ltx_keywords=keywords)
     report = preview(upgrader, catalogue, articles, downloaded)
     report.update(source=mode, updated=updated, avdb_codes=len(articles), history_codes=len(downloaded))
+    if approved and mode == "updated":
+        ready = reviewed_plan(db, report, links, approved, articles)
+        report["ready"] = list(ready)
+        if submit:
+            result = submit_reviewed(db, upgrader, ready)
+            report["batch"] = result
+            report["ready"] = [c for c in ready if c not in result["submitted"] + result["review"]]
+            with db:
+                db.execute("INSERT OR REPLACE INTO metadata VALUES ('last_batch',?)",
+                           (json.dumps(dict(result, time=report["time"])),))
+    if approved:
+        previous = db.execute("SELECT value FROM metadata WHERE key='last_batch'").fetchone()
+        if previous:
+            report["last_batch"] = json.loads(previous[0])
     save_report(db, report)
     return report
+
+
+def approvals(text):
+    """Local per-instance review list. Empty, invalid or ambiguous input grants nothing."""
+    approved = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.upper().split()
+        if (len(parts) != 2 or not re.fullmatch(r"[A-Z0-9]+-[0-9]+", parts[0])
+                or not re.fullmatch(r"[A-F0-9]{64}", parts[1]) or parts[0] in approved):
+            raise ValueError("invalid review list")
+        approved[parts[0]] = parts[1].lower()
+    return approved
+
+
+def file_id(link):
+    """Normalize the file identifier for alias detection, not the filename."""
+    if ED2K.fullmatch(link):
+        return "ed2k:" + link.split("|")[4].lower()
+    if link.lower().startswith("magnet:?"):
+        q = urllib.parse.parse_qs(link.split("?", 1)[1])
+        ids = [v[9:] for v in q.get("xt", []) if BTIH.fullmatch(v)]
+        if len(ids) == 1:
+            h = ids[0]
+            if len(h) == 32:
+                h = base64.b32decode(h.upper()).hex()
+            return "btih:" + h.lower()
+    return ""
+
+
+def digest(link):
+    return hashlib.sha256(link.encode("utf-8")).hexdigest()
+
+
+def reviewed_plan(db, report, links, approved, articles):
+    """A stale preview or a changed URL can never authorize a submission."""
+    if report["source"] != "updated":
+        raise ValueError("fresh snapshot required")
+    db.execute("CREATE TABLE IF NOT EXISTS snapshot_claims("
+               "file_id TEXT PRIMARY KEY, code TEXT UNIQUE, state TEXT NOT NULL)")
+    busy = dict(db.execute("SELECT file_id,code FROM snapshot_claims"))
+    seen = set(busy)
+    claimed = set(busy.values())
+    for group in articles.values():
+        for art in group:
+            identity = file_id(str(art.get("magnet") or "").strip())
+            if identity:
+                seen.add(identity)
+    ready = {}
+    for item in report["details"]:
+        code = item["code"]
+        if item["result"] not in ("old_crack", "censored") or item["files"] != 1:
+            continue
+        choices = links.get(code, [])
+        if len(choices) != 1 or code in claimed:
+            continue
+        link = choices[0]
+        if digest(link) != approved.get(code):
+            continue
+        identity = file_id(link)
+        if not identity or identity in seen:
+            continue
+        seen.add(identity)
+        ready[code] = (identity, link, item["result"])
+    return ready
+
+
+def submit_reviewed(db, upgrader, ready):
+    """Reuse the existing lifecycle after acceptance. A lost response is not retried."""
+    if upgrader.dry_run or not upgrader.avdb:
+        raise ValueError("submission disabled")
+    current = {}
+    for rule in upgrader.rules:
+        for code, files in upgrader._scan_library_by_code(rule).items():
+            if code in ready:
+                for path in files:
+                    current.setdefault(code, {})[path] = rule
+    result = {"submitted": [], "review": [], "skipped": []}
+    for code, (identity, link, reason) in ready.items():
+        if len(result["submitted"]) >= upgrader.batch_limit:
+            break
+        files = current.get(code, {})
+        if len(files) != 1 or (upgrader.store.get(code) or {}).get("status") in (
+                "SUBMITTED", "COMPLETED", "REVIEW"):
+            result["skipped"].append(code)
+            continue
+        path, rule = next(iter(files.items()))
+        if (not path.is_file() or not rule.cloud_staging or
+                classify_movie_version(path.name, upgrader.already_ltx_kw, upgrader.old_crack_kw) != reason):
+            result["skipped"].append(code)
+            continue
+        old = upgrader.index.lookup_by_library_path(str(path)) or {}
+        cloud = old.get("cloud_path") or ""
+        if not cloud:
+            try:
+                cloud = parse_cloud_path_from_strm(
+                    path.read_text(encoding="utf-8", errors="ignore"), rule.cloud_inbox,
+                    allowed_root=derive_cloud_media_root(rule.cloud_inbox)) or ""
+            except OSError:
+                result["skipped"].append(code)
+                continue
+        record = dict(code=code, zone_name=rule.name, reason=reason, old_library_path=str(path),
+                      old_inbox_path=old.get("inbox_path") or "", old_cloud_path=cloud,
+                      avdb_title=f"{code} Jasna-LTX")
+        with db:
+            created = db.execute("INSERT OR IGNORE INTO snapshot_claims VALUES (?,?,'PENDING')",
+                                 (identity, code)).rowcount
+        if not created:
+            result["skipped"].append(code)
+            continue
+        try:
+            upgrader.avdb.submit_snapshot(code, link, upgrader.downloader, rule.cloud_staging)
+        except Exception:
+            result["review"].append(code)
+            upgrader.store.upsert(**record, status="REVIEW", detail="快照提交未获成功回执，请核对 AVdb 和下载器，未重试")
+            with db:
+                db.execute("UPDATE snapshot_claims SET state='REVIEW' WHERE file_id=?", (identity,))
+            break
+        upgrader.store.upsert(**record, status="SUBMITTED", submitted_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                              detail="Jasna-LTX 已获 AVdb 提交回执，等待入库")
+        with db:
+            db.execute("UPDATE snapshot_claims SET state='SUBMITTED' WHERE file_id=?", (identity,))
+        result["submitted"].append(code)
+    return result

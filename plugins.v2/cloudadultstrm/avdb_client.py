@@ -106,7 +106,11 @@ class AVdbClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw else {}
+                result = json.loads(raw) if raw else {}
+                if self.require_complete and (not isinstance(result, dict) or
+                        result.get("code", 0) not in (0, "0") or result.get("success") is False):
+                    raise AVdbError("AVdb 业务请求失败")
+                return result
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and retry_auth and self.password:
                 self._ensure_token(force_refresh=True)
@@ -508,6 +512,23 @@ class AVdbClient:
         if succeeded == 0 and first_err is not None:
             raise first_err
         return done
+
+    def submit_snapshot(self, code: str, link: str, downloader: str, save_path: str) -> None:
+        """Submit once. Never log the response body, URL or downloader secrets."""
+        try:
+            result = self._request_json(
+                "POST", "/api/v1/articles/download/raw/manul",
+                body={"number": code, "title": f"{code} LTX", "magnet": link,
+                      "source_name": "Jasna-LTX", "section": "LTX",
+                      "downloader": downloader, "save_path": save_path},
+                retry_auth=False,
+            )
+        except Exception:
+            raise AVdbError("未获得 AVdb 提交回执，先核对下载器") from None
+        if (not isinstance(result, dict) or isinstance(result.get("code"), bool)
+                or result.get("code") not in (0, "0")
+                or result.get("success") is False or result.get("data") is False):
+            raise AVdbError("AVdb 未确认受理，请核对下载记录")
 
     def submit_download(self, tid: int, downloader: str, save_path: str) -> dict:
         """Submit an AVdb article download to the specified downloader & cloud staging path."""
