@@ -5,7 +5,7 @@
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.4.0-2563eb)](../../package.v2.json)
+[![Version](https://img.shields.io/badge/Release-v2.4.1-2563eb)](../../package.v2.json)
 [![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
 [![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
@@ -13,14 +13,15 @@
 > 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（Yori（原 NGi）/ MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。
 > 用 **「视频全程不下盘、不上传，本地只读写轻量 STRM 与元数据」** 的全云端思路，彻底替代传统「下载到本地 → 本地整理刮削 → 重新上传网盘」的沉重流程，并打通 **云端清洗转移 → STRM 硬链刮削 → Emby 看完即删联动清 115 → AVdb LTX 破解洗版 → 三端一致性巡检** 的完整闭环。
 
-## 多源 LTX 洗版与 Jasna-LTX 补充源
+## 多源 LTX 洗版与无 AVdb 独立洗版
 
-在「LTX 破解洗版」页签中勾选 **「启用 Jasna-LTX 补充源」**（默认关闭），即可将开源目录 [liqman/ltx-catalogue](https://github.com/liqman/ltx-catalogue) 无缝并入统一的定时 / 手动 LTX 洗版引擎：
+在「LTX 破解洗版」页签中勾选 **「启用 Jasna-LTX 补充源」**（默认关闭），即可将开源目录 [liqman/ltx-catalogue](https://github.com/liqman/ltx-catalogue) 无缝并入统一的定时 / 手动 LTX 洗版引擎，并支持两种运行模式：
 
-- **AVdb 优先、补充源补位**：每轮洗版先检索 AVdb 全库（`ltx` / `ltxjav` / 跨站 LTX 版块等）；仅当 AVdb 未匹配到可用资源时，才尝试从 `Jasna-LTX` 补位。
-- **自动合规校验与条件缓存**：通过 ETag（`If-None-Match`）条件拉取固定 CSV 并缓存至 `ltx_snapshot.db`，不上传任何媒体库信息；仅接受格式合法的 `ed2k://` 或单 `btih` `magnet:` 且去重后**唯一无歧义**的链接；网络异常时降级沿用缓存或仅跑 AVdb 主源，不影响主流程。
-- **统一闭环与失败保护**：共用同一轮定时任务、单批上限、演练模式、洗版报告（来源为 `Jasna-LTX` 时自动标注）、`+2/+10/+30/+60/+120m` 智能接力搬运与先立后破旧版清理；若提交未获 AVdb 明确回执则标为 `REVIEW` 不盲目重试。
-- **CloudDrive2 离线失败自动拉黑**：开启「检查离线下载结果」（地址与令牌留空即可复用 MoviePilot v3 中 `CloudDrive2Notify` 的连接）后，每 2 分钟只读查询在途下载目录；确认 115 离线失败后保留旧版、按资源指纹拉黑失效链接并发通知，同番号的其他版本仍可继续洗版；也支持通过「确认离线失败的番号」手动补标。
+- **双源互补模式（已配置 AVdb）**：AVdb 优先（`ltx` / `ltxjav` / 跨站 LTX 版块等），AVdb 未匹配到时自动由 `Jasna-LTX` 补位；所有任务统一经 AVdb 接口提交，保留完整 AVdb 下载记录。
+- **无 AVdb 独立模式（未配置 AVdb）**：无需额外部署 AVdb 与 PostgreSQL，直接以 `Jasna-LTX` 为数据源，通过插件内置的零依赖 CloudDrive2 gRPC-Web `AddOfflineFiles` 接口（间隔 2 秒防限流，地址与令牌留空自动复用 `CloudDrive2Notify` 配置）直推 115 离线下载，完整跑通扫库 → 离线 → 自动补 `-LTX` 转移 → 先立后破清老版。
+- **自动合规校验与条件缓存**：通过 ETag（`If-None-Match`）条件拉取固定 CSV 并缓存至 `ltx_snapshot.db`，不上传任何媒体库信息；仅接受格式合法的 `ed2k://` 或单 `btih` `magnet:` 且去重后**唯一无歧义**的链接；双源模式下若补充源拉取失败，自动降级仅跑 AVdb 主源。
+- **统一闭环与失败保护**：共用同一轮定时任务、单批上限、演练模式、洗版报告（来源为 `Jasna-LTX` 时自动标注）、`+2/+10/+30/+60/+120m` 智能接力搬运与先立后破旧版清理；若提交未获明确回执则标为 `REVIEW` 不盲目重试。
+- **CloudDrive2 离线失败自动拉黑**：开启「检查离线下载结果」后，每 2 分钟只读查询在途下载目录（有/无 AVdb 均可用）；确认 115 离线失败后保留旧版、按资源指纹拉黑失效链接并发通知，同番号的其他版本仍可继续洗版；也支持通过「确认离线失败的番号」手动补标。
 
 ---
 

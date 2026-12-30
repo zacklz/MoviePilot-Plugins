@@ -71,7 +71,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.4.0"
+    plugin_version = "2.4.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1083,7 +1083,9 @@ class CloudAdultStrm(_PluginBase):
                     "kwargs": {},
                 }
             )
-        if self._ltx_enabled and self._ltx_cd2_check and self._avdb_downloader.lower() == "clouddrive":
+        if self._ltx_enabled and self._ltx_cd2_check and (
+            not self._avdb_url or self._avdb_downloader.lower() == "clouddrive"
+        ):
             services.append({
                 "id": "CloudAdultStrm_ltx_download_status",
                 "name": "115成人STRM · 洗版离线状态",
@@ -1258,8 +1260,8 @@ class CloudAdultStrm(_PluginBase):
         if not self._rules or not self._ltx_store or not self._index:
             return None
         avdb = self._build_avdb()
-        if not avdb:
-            logger.warning("[CloudAdultStrm] LTX 洗版跳过：未配置 AVdb 地址")
+        if not avdb and not self._ltx_jasna_enabled:
+            logger.warning("[CloudAdultStrm] LTX 洗版跳过：未配置 AVdb 地址且未启用 Jasna-LTX 补充源")
             return None
         if not self._ltx_lock.acquire(blocking=False):
             logger.info("[CloudAdultStrm] LTX 洗版任务已在运行，跳过本次并发触发")
@@ -1276,6 +1278,10 @@ class CloudAdultStrm(_PluginBase):
                 except Exception as exc:
                     logger.warning(f"[CloudAdultStrm] 读取 Emby 入库时间失败，将回退到 NFO/文件时间：{exc}")
             extra_sources = self._load_extra_ltx_sources()
+            if not avdb and not extra_sources:
+                logger.warning("[CloudAdultStrm] LTX 洗版跳过：未配置 AVdb 且 Jasna-LTX 补充源暂无可用数据")
+                return None
+            offline_client = None if avdb else self._build_offline_client()
             upgrader = LtxUpgrader(
                 rules=self._rules,
                 store=self._ltx_store,
@@ -1295,6 +1301,7 @@ class CloudAdultStrm(_PluginBase):
                 batch_limit=self._ltx_batch_limit,
                 emby_dates=emby_dates,
                 extra_sources=extra_sources,
+                offline_client=offline_client,
                 logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             )
             report = upgrader.run()
@@ -1775,7 +1782,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载并在 +2/+10/+30/+60/+120 分钟智能退避接力清洗转移（全部洗完自动收工）；新版入库后秒级验收并清理老版（先立后破）。",
+                                                            "text": "自动扫描 JP 成品库中的有码老片与早期老破解片，支持「AVdb 全库主源 + Jasna-LTX 补充源」双源洗版，也支持不部署 AVdb 时直接通过 Jasna-LTX + CloudDrive2 独立离线洗版；推送后在 +2/+10/+30/+60/+120 分钟智能退避接力转移，新版入库后秒级验收并清理老版（先立后破）。",
                                                         },
                                                     }
                                                 ],
@@ -1796,10 +1803,10 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_jasna_enabled", "label": "启用 Jasna-LTX 补充源"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 8, "class": "d-flex align-center"}, "content": [
-                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "AVdb 优先；未匹配到时自动从开源目录 liqman/ltx-catalogue 补位（仅接收唯一合规链接，共用同一轮洗版、失败拉黑与先立后破）。"},
+                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "配置了 AVdb 时作为补位源（AVdb 优先）；未配置 AVdb 时可独立运行并通过 CloudDrive2 直推 115 离线（仅接收唯一合规链接，共用失败拉黑与先立后破）。"},
                                             ]},
                                             {"component": "VCol", "props": {"cols": 12, "class": "py-0"}, "content": [{"component": "VDivider"}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址", "placeholder": "http://192.168.1.100:8000", "hint": "仅联动 AVdb 查询 LTX 源与推送下载", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址（可选）", "placeholder": "http://192.168.1.100:8000", "hint": "留空时开启上方 Jasna-LTX 补充源即可通过 CloudDrive2 独立洗版", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_user", "label": "AVdb 账号"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_pass", "label": "AVdb 密码", "type": "password"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VTextField", "props": {"model": "avdb_downloader", "label": "AVdb 下载器名", "placeholder": "clouddrive"}}]},
@@ -1809,7 +1816,7 @@ class CloudAdultStrm(_PluginBase):
                                         "component": "VRow",
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cd2_check", "label": "检查离线下载结果"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cd2_url", "label": "CloudDrive2 地址", "hint": "地址与令牌留空时使用 CloudDrive2Notify 的配置", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cd2_url", "label": "CloudDrive2 地址", "hint": "无 AVdb 直推离线或检查离线结果时使用；留空自动复用 CloudDrive2Notify 配置", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cd2_token", "label": "CloudDrive2 令牌", "type": "password"}}]},
                                             {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextField", "props": {"model": "ltx_confirm_failed", "label": "确认离线失败的番号", "hint": "仅填写已核实失败的在途番号。保存后排除对应资源。", "persistent-hint": True}}]},
                                         ],

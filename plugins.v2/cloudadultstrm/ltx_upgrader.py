@@ -444,6 +444,8 @@ class LtxUpgrader:
         batch_limit: int = 5,
         emby_dates: Optional[Dict[str, int]] = None,
         extra_sources: Optional[Dict[str, Dict[str, List[str]]]] = None,
+        offline_client: Any = None,
+        direct_submit_delay: float = 2.0,
         logger_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.rules = [r for r in rules if r.region == "JP"]
@@ -465,6 +467,8 @@ class LtxUpgrader:
         self.batch_limit = max(1, int(batch_limit or 5))
         self.emby_dates = emby_dates or {}
         self.extra_sources = extra_sources or {}
+        self.offline_client = offline_client
+        self.direct_submit_delay = max(0.0, float(direct_submit_delay))
         self._log = logger_fn or (lambda msg: None)
 
     def _pick_extra_source_article(self, code: str, blocked: Set[str]) -> Optional[dict]:
@@ -803,29 +807,38 @@ class LtxUpgrader:
         if not self.rules:
             self._log("[LTX] 未配置 JP 分区，跳过 LTX 洗版扫描")
             return report
-        if not self.avdb:
-            self._log("[LTX] 未配置 AVdb 连接信息，跳过 LTX 洗版扫描")
+        if not self.avdb and not self.extra_sources:
+            self._log("[LTX] 未配置 AVdb 且未启用补充数据源，跳过 LTX 洗版扫描")
             return report
 
         blocked = self.store.failed_download_ids()
         failed_codes = self.store.failed_download_codes() if blocked else set()
-        if isinstance(self.avdb, AVdbClient):
-            self.avdb.failed_download_ids = blocked
-        # Fetch LTX articles & download history across ALL AVdb sites by keyword (ltx + sehuatang + x1080x...)
-        try:
-            ltx_articles = self.avdb.list_ltx_articles(ltx_keywords=self.ltx_search_kw)
-        except TypeError:
-            ltx_articles = self.avdb.list_ltx_articles()
-        try:
-            downloaded_history = self.avdb.list_ltx_downloaded_numbers(ltx_keywords=self.ltx_search_kw)
-        except TypeError:
-            downloaded_history = self.avdb.list_ltx_downloaded_numbers()
-        self._log(
-            f"[LTX] AVdb 全站 LTX 索引加载完成（关键词 {self.ltx_search_kw}）：可升级源 {len(ltx_articles)} 个番号，历史已下载 {len(downloaded_history)} 个番号"
-        )
+        if self.avdb:
+            if isinstance(self.avdb, AVdbClient):
+                self.avdb.failed_download_ids = blocked
+            # Fetch LTX articles & download history across ALL AVdb sites by keyword (ltx + sehuatang + x1080x...)
+            try:
+                ltx_articles = self.avdb.list_ltx_articles(ltx_keywords=self.ltx_search_kw)
+            except TypeError:
+                ltx_articles = self.avdb.list_ltx_articles()
+            try:
+                downloaded_history = self.avdb.list_ltx_downloaded_numbers(ltx_keywords=self.ltx_search_kw)
+            except TypeError:
+                downloaded_history = self.avdb.list_ltx_downloaded_numbers()
+            self._log(
+                f"[LTX] AVdb 全站 LTX 索引加载完成（关键词 {self.ltx_search_kw}）：可升级源 {len(ltx_articles)} 个番号，历史已下载 {len(downloaded_history)} 个番号"
+            )
+        else:
+            ltx_articles = {}
+            downloaded_history = set()
+            src_names = "、".join(self.extra_sources.keys())
+            self._log(f"[LTX] 未配置 AVdb，进入无 AVdb 独立洗版模式（数据源：{src_names}）")
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         submitted_this_run = 0
+        missing_direct_client = not self.dry_run and not self.avdb and self.offline_client is None
+        if missing_direct_client:
+            self._log("[LTX] 无 AVdb 正式洗版缺少 CloudDrive2 连接配置（请填写 CD2 地址与令牌，或安装配置 CloudDrive2Notify），本次仅执行在途验收，不推送新任务")
 
         for rule in self.rules:
             by_code = self._scan_library_by_code(rule)
@@ -833,6 +846,8 @@ class LtxUpgrader:
 
             # Phase A: check if any previously submitted upgrades have now landed cleanly
             self._phase_a_complete_landed_upgrades(rule, by_code, report)
+            if missing_direct_client:
+                continue
 
             # Phase B: scan for new upgradeable candidates
             for code, strms in sorted(by_code.items()):
@@ -1003,13 +1018,22 @@ class LtxUpgrader:
                     continue
 
                 try:
+                    via_cd2_direct = False
                     if raw_link:
-                        self.avdb.submit_snapshot(
-                            code=code,
-                            link=raw_link,
-                            downloader=self.downloader,
-                            save_path=rule.cloud_staging,
-                        )
+                        if self.avdb:
+                            self.avdb.submit_snapshot(
+                                code=code,
+                                link=raw_link,
+                                downloader=self.downloader,
+                                save_path=rule.cloud_staging,
+                            )
+                        elif self.offline_client:
+                            if submitted_this_run > 0 and self.direct_submit_delay > 0:
+                                time.sleep(self.direct_submit_delay)
+                            self.offline_client.add_offline_files(raw_link, rule.cloud_staging)
+                            via_cd2_direct = True
+                        else:
+                            raise RuntimeError("缺少 AVdb 或 CloudDrive2 离线下载配置")
                     else:
                         self.avdb.submit_download(
                             tid=art["tid"],
@@ -1018,11 +1042,11 @@ class LtxUpgrader:
                         )
                     submitted_this_run += 1
                     report.submitted += 1
-                    detail = (
-                        f"已推送 LTX 破解版下载（{reason_cn}，来源 {source_name}）→ {rule.cloud_staging}"
-                        if raw_link
-                        else f"已推送 LTX 破解版下载（{reason_cn}，tid={art['tid']}）→ {rule.cloud_staging}"
-                    )
+                    if raw_link:
+                        via_label = "CloudDrive2 直推" if via_cd2_direct else "AVdb 通道"
+                        detail = f"已推送 LTX 破解版下载（{reason_cn}，来源 {source_name} · {via_label}）→ {rule.cloud_staging}"
+                    else:
+                        detail = f"已推送 LTX 破解版下载（{reason_cn}，tid={art['tid']}）→ {rule.cloud_staging}"
                     self.store.upsert(
                         code=code,
                         zone_name=rule.name,
@@ -1051,12 +1075,17 @@ class LtxUpgrader:
                             "source": source_name,
                         }
                     )
-                    tag = f"source={source_name}" if raw_link else f"tid={art['tid']}"
+                    tag = (
+                        f"source={source_name} via={'CD2' if via_cd2_direct else 'AVdb'}"
+                        if raw_link
+                        else f"tid={art['tid']}"
+                    )
                     self._log(f"[LTX] SUBMITTED {code} {tag} -> {rule.cloud_staging}")
                 except Exception as exc:
                     report.errors += 1
                     if raw_link:
-                        detail = f"推送 {source_name} 未获明确回执，请核对 AVdb 和下载器，未自动重试：{exc}"
+                        channel = "AVdb" if self.avdb else "CloudDrive2"
+                        detail = f"推送 {source_name}（{channel}）未获明确回执，请核对下载器，未自动重试：{exc}"
                         fail_status = "REVIEW"
                     else:
                         detail = f"推送 AVdb 下载失败：{exc}"

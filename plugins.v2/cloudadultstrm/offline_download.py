@@ -79,6 +79,11 @@ def _fields(data):
         yield field, value
 
 
+def _encode_string(field_number: int, value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return _varint((field_number << 3) | 2) + _varint(len(raw)) + raw
+
+
 def _response(data, header_status):
     status = header_status
     messages = []
@@ -138,6 +143,46 @@ class OfflineDownloadClient:
             if identity:
                 tasks[identity].append((values.get(7, 0), values.get(4, 0)))
         return tasks
+
+    def add_offline_files(self, urls: str, to_folder: str) -> None:
+        """Submit offline download URL(s) directly to CloudDrive2 via gRPC-Web AddOfflineFiles.
+
+        Never includes raw URLs or tokens in raised error messages.
+        """
+        clean_urls = (urls or "").strip()
+        clean_folder = (to_folder or "").strip()
+        if not clean_urls or not clean_folder:
+            raise ValueError("CloudDrive2 offline submit requires urls and to_folder")
+        # AddOfflineFileRequest { string urls = 1; string toFolder = 2; }
+        payload = _encode_string(1, clean_urls) + _encode_string(2, clean_folder)
+        request = urllib.request.Request(
+            self._url + "/clouddrive.CloudDriveFileSrv/AddOfflineFiles",
+            data=struct.pack(">BI", 0, len(payload)) + payload,
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Content-Type": "application/grpc-web+proto",
+                "Accept": "application/grpc-web+proto",
+                "X-Grpc-Web": "1",
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=20) as response:
+            raw = response.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                raise ValueError("CloudDrive2 response too large")
+            data = _response(raw, response.headers.get("grpc-status"))
+        # FileOperationResult { bool success = 1; string errorMessage = 2; }
+        values = dict(_fields(data))
+        if not values.get(1):
+            err_msg = values.get(2, b"")
+            if isinstance(err_msg, bytes):
+                err_text = err_msg.decode("utf-8", errors="replace").strip()
+            else:
+                err_text = ""
+            # Avoid echoing any link or secret that an upstream error string might include
+            safe_err = err_text[:120] if err_text and "://" not in err_text else "CloudDrive2 未确认受理离线任务"
+            raise RuntimeError(safe_err or "CloudDrive2 未确认受理离线任务")
 
 
 def download_failed(tasks, identity, submitted_at):

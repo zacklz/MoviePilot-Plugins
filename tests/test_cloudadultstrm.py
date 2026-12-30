@@ -2520,6 +2520,108 @@ class TestUnifiedMultiSourceLtx(unittest.TestCase):
             with patch.object(snap, "fetch_extra_links", side_effect=OSError("github down")):
                 self.assertEqual(plugin._load_extra_ltx_sources(), {})
 
+    def test_v241_standalone_no_avdb_direct_cd2_wash_and_grpc_codec(self):
+        import io
+        import struct
+        from unittest.mock import Mock, patch
+        from cloudadultstrm import ltx_snapshot as snap
+        from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
+        from cloudadultstrm.offline_download import OfflineDownloadClient, _encode_string, _fields
+
+        # 1) Verify AddOfflineFiles gRPC-Web wire encoding & response decoding
+        link1 = "ed2k://|file|NOAV-101.mp4|100|" + "1" * 32 + "|/"
+        link2 = "ed2k://|file|NOAV-202.mp4|200|" + "2" * 32 + "|/"
+
+        class FakeGrpcResp(io.BytesIO):
+            def __init__(self, body_msg: bytes, grpc_status: str = "0"):
+                framed = struct.pack(">BI", 0, len(body_msg)) + body_msg
+                super().__init__(framed)
+                self.headers = {"grpc-status": grpc_status}
+
+        cli = OfflineDownloadClient("http://127.0.0.1:19798", "tok-secret")
+        with patch.object(snap.urllib.request, "build_opener") as opener:
+            op = opener.return_value.open
+            # success=true (field 1 varint = 1 -> b"\x08\x01")
+            op.return_value = FakeGrpcResp(b"\x08\x01")
+            cli.add_offline_files(link1, "/115open/云下载/9KG/JP")
+            req = op.call_args[0][0]
+            self.assertEqual(req.full_url, "http://127.0.0.1:19798/clouddrive.CloudDriveFileSrv/AddOfflineFiles")
+            self.assertEqual(req.get_header("Authorization"), "Bearer tok-secret")
+            flag, length = struct.unpack_from(">BI", req.data, 0)
+            self.assertEqual((flag, length), (0, len(req.data) - 5))
+            decoded = dict(_fields(req.data[5:]))
+            self.assertEqual(decoded[1].decode("utf-8"), link1)
+            self.assertEqual(decoded[2].decode("utf-8"), "/115open/云下载/9KG/JP")
+
+            # success=false with errorMessage -> raises RuntimeError without leaking link
+            fail_msg = b"\x08\x00" + _encode_string(2, "10008 任务已存在")
+            op.return_value = FakeGrpcResp(fail_msg)
+            with self.assertRaises(RuntimeError) as cm:
+                cli.add_offline_files(link1, "/115open/云下载/9KG/JP")
+            self.assertIn("10008", str(cm.exception))
+            self.assertNotIn("ed2k://", str(cm.exception))
+
+        # 2) Standalone no-AVdb LtxUpgrader: dry-run works without CD2; live without CD2 skips Phase B; live with CD2 submits!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib"
+            lib.mkdir()
+            (lib / "NOAV-101.strm").write_text("local", encoding="utf-8")
+            (lib / "NOAV-202.strm").write_text("local", encoding="utf-8")
+            rule = ZoneRule("/staging/JP", "/in/JP", "/local/in/JP", str(lib), "/115media/JP", "JP")
+            store = LtxUpgradeStore(root / "ltx.db")
+            idx = InodeIndex(root / "idx.db")
+            extra = {"Jasna-LTX": {"NOAV-101": [link1], "NOAV-202": [link2]}}
+
+            # Dry-run with avdb=None and offline_client=None works
+            up_dry = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=None, dry_run=True,
+                batch_limit=5, extra_sources=extra, offline_client=None, direct_submit_delay=0.0,
+            )
+            rep_dry = up_dry.run()
+            self.assertEqual(rep_dry.dry_would_submit, 2)
+
+            # Live with avdb=None and offline_client=None safely skips Phase B
+            up_nocd2 = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=None, dry_run=False,
+                batch_limit=5, extra_sources=extra, offline_client=None, direct_submit_delay=0.0,
+            )
+            rep_nocd2 = up_nocd2.run()
+            self.assertEqual(rep_nocd2.submitted, 0)
+            self.assertEqual(rep_nocd2.errors, 0)
+
+            # Live with avdb=None and offline_client submits directly to CD2
+            cd2_mock = Mock()
+            up_live = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=None, dry_run=False,
+                batch_limit=5, extra_sources=extra, offline_client=cd2_mock, direct_submit_delay=0.0,
+            )
+            rep_live = up_live.run()
+            self.assertEqual(rep_live.submitted, 2)
+            self.assertEqual(cd2_mock.add_offline_files.call_count, 2)
+            cd2_mock.add_offline_files.assert_any_call(link1, "/staging/JP")
+            cd2_mock.add_offline_files.assert_any_call(link2, "/staging/JP")
+            self.assertEqual(store.get("NOAV-101")["status"], "SUBMITTED")
+            self.assertEqual(store.get("NOAV-101")["resource_id"], "ed2k:" + "1" * 32)
+            self.assertIn("CloudDrive2 直推", store.get("NOAV-101")["detail"])
+
+            # 3) End-to-end CloudAdultStrm plugin without avdb_url runs & registers CD2 check even if avdb_downloader != clouddrive
+            plugin = CloudAdultStrm()
+            plugin.get_data_path = lambda: root
+            plugin.init_plugin({
+                "enabled": True,
+                "ltx_enabled": True,
+                "ltx_dry_run": False,
+                "ltx_jasna_enabled": True,
+                "ltx_cd2_check": True,
+                "avdb_url": "",
+                "avdb_downloader": "qbittorrent",
+                "zone_rules": f"/staging/JP|/in/JP|/local/in/JP|{lib}|/115media/JP|JP",
+            })
+            svc_ids = [s["id"] for s in plugin.get_service()]
+            self.assertIn("CloudAdultStrm_ltx", svc_ids)
+            self.assertIn("CloudAdultStrm_ltx_download_status", svc_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
