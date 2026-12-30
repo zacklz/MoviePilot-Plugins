@@ -57,6 +57,9 @@ from .organizer import CloudOrganizer
 from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
 
+DEFAULT_SNAPSHOT_TIME = "11:00"
+DEFAULT_SNAPSHOT_JITTER_MINUTES = 30
+MAX_SNAPSHOT_JITTER_MINUTES = 180
 MAX_AUDIT_ITEMS = 80
 MAX_DAILY_GROUPS = 14
 MAX_LTX_HISTORY_ROWS = 2000
@@ -70,7 +73,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.3.0"
+    plugin_version = "2.3.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -140,6 +143,7 @@ class CloudAdultStrm(_PluginBase):
     _deleter: Optional[SafeCloudDeleter] = None
     _organize_lock = threading.Lock()
     _snapshot_daily = False
+    _snapshot_schedule: Optional[Tuple[int, int, int]] = None
     _snapshot_enabled = False
     _snapshot_auto = False
     _snapshot_reviews = ""
@@ -192,6 +196,9 @@ class CloudAdultStrm(_PluginBase):
         self._snapshot_enabled = config.get("snapshot_enabled") is True
         self._snapshot_reviews = (config.get("snapshot_reviews") or "").strip()
         self._snapshot_daily = bool(config.get("ltx_snapshot_daily", False))
+        self._snapshot_schedule = self._parse_snapshot_schedule(config)
+        if self._snapshot_daily and self._snapshot_schedule is None:
+            logger.error("[CloudAdultStrm] 每日快照已暂停，请检查开始时间（HH:MM）和最大随机延迟（1～180 分钟）")
         self._ltx_enabled = bool(config.get("ltx_enabled", False))
         self._ltx_dry_run = bool(config.get("ltx_dry_run", True))
         self._ltx_cron = (config.get("ltx_cron") or "30 15 * * *").strip()
@@ -1080,12 +1087,13 @@ class CloudAdultStrm(_PluginBase):
                     "kwargs": {},
                 }
             )
-        if self._snapshot_daily:
+        if self._snapshot_daily and self._snapshot_schedule:
+            hour, minute, delay = self._snapshot_schedule
             live = self._snapshot_live_daily()
             services.append({
                 "id": "CloudAdultStrm_snapshot",
                 "name": "115成人STRM · Jasna-LTX " + ("每日清单洗版" if live else "每日快照只读预演"),
-                "trigger": CronTrigger.from_crontab("0 11 * * *"),
+                "trigger": CronTrigger(hour=hour, minute=minute, jitter=delay * 60),
                 "func": self.run_snapshot_daily if live else self.run_snapshot_preview,
                 "kwargs": {},
             })
@@ -1141,15 +1149,37 @@ class CloudAdultStrm(_PluginBase):
             f"[CloudAdultStrm] 已预约 LTX 智能退避接力转移（本次推送 {submitted_count} 部，档位 {mins_desc}，洗完自动提前收工）"
         )
 
+    @staticmethod
+    def _parse_snapshot_schedule(config: dict) -> Optional[Tuple[int, int, int]]:
+        start = str(config.get("snapshot_time", DEFAULT_SNAPSHOT_TIME)).strip()
+        delay = str(config.get("snapshot_jitter_minutes", DEFAULT_SNAPSHOT_JITTER_MINUTES)).strip()
+        if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", start):
+            return None
+        if not re.fullmatch(r"[0-9]{1,3}", delay) or not 1 <= int(delay) <= MAX_SNAPSHOT_JITTER_MINUTES:
+            return None
+        hour, minute = map(int, start.split(":"))
+        return hour, minute, int(delay)
+
+    def _snapshot_schedule_label(self) -> str:
+        if not self._snapshot_daily:
+            return "每日同步关闭"
+        if self._snapshot_schedule is None:
+            return "每日同步暂停，请检查开始时间和最大随机延迟"
+        hour, minute, delay = self._snapshot_schedule
+        end_hour, end_minute = divmod(hour * 60 + minute + delay, 60)
+        tomorrow = "次日 " if end_hour >= 24 else ""
+        mode = "按清单自动提交" if self._snapshot_live_daily() else "只读预演"
+        return f"每日 {hour:02}:{minute:02}～{tomorrow}{end_hour % 24:02}:{end_minute:02} 随机执行 · {mode}"
+
     def _snapshot_live_daily(self) -> bool:
-        return bool(self._enabled and self._snapshot_daily and self._snapshot_auto
+        return bool(self._enabled and self._snapshot_daily and self._snapshot_schedule and self._snapshot_auto
                     and self._snapshot_enabled and self._ltx_enabled
                     and not self._ltx_dry_run and self._snapshot_reviews)
 
     def run_snapshot_daily(self) -> Optional[dict]:
         if self._snapshot_live_daily():
             return self.run_snapshot_submit()
-        return self.run_snapshot_preview() if self._enabled and self._snapshot_daily else None
+        return self.run_snapshot_preview() if self._enabled and self._snapshot_daily and self._snapshot_schedule else None
 
     def run_snapshot_preview(self) -> Optional[dict]:
         """A scheduled or manual preview has no access to the submit branch."""
@@ -1218,10 +1248,12 @@ class CloudAdultStrm(_PluginBase):
     def _snapshot_panel(self) -> Optional[dict]:
         report = ltx_snapshot.last_report(Path(self.get_data_path()) / "ltx_snapshot.db")
         if not report:
+            if self._snapshot_daily:
+                return {"component": "div", "text": f"Jasna-LTX · {self._snapshot_schedule_label()}"}
             return None
         counts = report["counts"]
         cached = report["source"] == "cached"
-        mode = "每日 11 点按清单自动提交" if self._snapshot_live_daily() else "每日自动提交关闭"
+        mode = self._snapshot_schedule_label()
         items = [
             {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold"},
              "text": f"Jasna-LTX · {mode}　{report['time']}"},
@@ -1793,12 +1825,25 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "ltx_snapshot_daily", "label": "每日 11 点同步 Jasna-LTX 快照"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "ltx_snapshot_daily", "label": "每日同步 Jasna-LTX 快照"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_now", "label": "立即预演快照一次（不下载、不清理）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VTextField", "props": {
+                                                    "model": "snapshot_time", "label": "快照开始时间", "type": "time",
+                                                    "step": 60, "hint": "按 MoviePilot 所在时区，每天执行一次", "persistent-hint": True,
+                                                }},
+                                            ]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VTextField", "props": {
+                                                    "model": "snapshot_jitter_minutes", "label": "最大随机延迟（分钟）",
+                                                    "type": "number", "min": 1, "max": MAX_SNAPSHOT_JITTER_MINUTES, "step": 1,
+                                                    "hint": "1～180 分钟。每个实例每天独立随机延后，手动操作不等待。", "persistent-hint": True,
+                                                }},
+                                            ]},
                                             {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "手动预演不下载。每日同步仅在开启自动提交后按清单洗版。正式提交使用 AVdb 下载器并沿用原洗版的批量、验收及旧版清理设置。演练模式下禁止提交。"}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_enabled", "label": "允许快照正式洗版（仅限已核对版本）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_submit", "label": "立即提交快照洗版一次（真实下载）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_auto", "label": "每日 11 点同步后自动提交已核对版本（真实下载）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_auto", "label": "每日同步后自动提交已核对版本（真实下载）"}}]},
                                             {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "snapshot_reviews", "label": "已核对版本清单", "rows": 3, "hint": "每行一个番号、空格和链接 SHA-256。空清单不提交，变更链接需重新核对。", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址", "placeholder": "http://192.168.1.100:8000", "hint": "仅联动 AVdb 查询 LTX 源与推送下载", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_user", "label": "AVdb 账号"}}]},
@@ -1905,6 +1950,8 @@ class CloudAdultStrm(_PluginBase):
             "run_snapshot_submit": False,
             "run_snapshot_now": False,
             "ltx_snapshot_daily": False,
+            "snapshot_time": DEFAULT_SNAPSHOT_TIME,
+            "snapshot_jitter_minutes": DEFAULT_SNAPSHOT_JITTER_MINUTES,
         }
 
     @staticmethod

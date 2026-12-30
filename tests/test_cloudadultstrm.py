@@ -14,6 +14,9 @@ if "apscheduler" not in sys.modules:
     aps_trig = types.ModuleType("apscheduler.triggers")
     aps_cron = types.ModuleType("apscheduler.triggers.cron")
     class _CronTrigger:
+        def __init__(self, *, hour, minute, jitter):
+            self.hour, self.minute, self.jitter = hour, minute, jitter
+
         @staticmethod
         def from_crontab(expr):
             return ("cron", expr)
@@ -2470,6 +2473,53 @@ class TestReviewedSnapshots(unittest.TestCase):
         self.assertNotIn("movie_id",kw["body"])
         self.assertEqual(kw["body"]["save_path"],"/JP")
 
+    def test_daily_snapshot_schedule_and_form(self):
+        from unittest.mock import patch
+        plugin = CloudAdultStrm()
+        plugin.get_data_path = lambda: self.root
+        cfg = dict(enabled=True, ltx_snapshot_daily=True, ltx_enabled=True)
+        plugin.init_plugin(cfg)
+        form, defaults = plugin.get_form()
+        self.assertEqual(defaults["snapshot_time"], "11:00")
+        self.assertEqual(defaults["snapshot_jitter_minutes"], 30)
+        self.assertNotIn("每日 11 点", str(form))
+        for field in ("snapshot_time", "snapshot_jitter_minutes"):
+            self.assertIn(field, str(form))
+        for override, expected, window in (
+            ({}, (11, 0, 1800), "11:00～11:30"),
+            (dict(snapshot_time="23:50", snapshot_jitter_minutes="20"), (23, 50, 1200), "23:50～次日 00:10"),
+            (dict(snapshot_time="00:00", snapshot_jitter_minutes=1), (0, 0, 60), "00:00～00:01"),
+            (dict(snapshot_time="8:05", snapshot_jitter_minutes=180), (8, 5, 10800), "08:05～11:05"),
+        ):
+            with self.subTest(override=override), patch("cloudadultstrm.CronTrigger") as cron:
+                plugin.init_plugin(dict(cfg, **override))
+                services = {s["id"]: s for s in plugin.get_service()}
+                cron.from_crontab.assert_called_once_with("30 15 * * *")
+                hour, minute, seconds = expected
+                cron.assert_called_once_with(hour=hour, minute=minute, jitter=seconds)
+                self.assertIs(services["CloudAdultStrm_snapshot"]["trigger"], cron.return_value)
+                self.assertIn(window, str(plugin._snapshot_panel()))
+                self.assertIn("只读预演", str(plugin._snapshot_panel()))
+
+    def test_invalid_schedule_only_pauses_daily_snapshot(self):
+        from unittest.mock import Mock
+        plugin = CloudAdultStrm()
+        plugin.get_data_path = lambda: self.root
+        plugin._snapshot_task = Mock()
+        cfg = dict(enabled=True, ltx_enabled=True, ltx_dry_run=False, ltx_snapshot_daily=True,
+                   snapshot_enabled=True, snapshot_auto=True, snapshot_reviews="AAA-101 " + self.approved["AAA-101"])
+        for field, values in (("snapshot_time", ("24:00", "12:60", "0 11 * * *", "", None)),
+                              ("snapshot_jitter_minutes", (0, -1, 181, "2.5", "", None, True))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    plugin.init_plugin(dict(cfg, **{field: value}))
+                    self.assertEqual([s["id"] for s in plugin.get_service()], ["CloudAdultStrm_ltx"])
+                    self.assertIn("暂停", str(plugin._snapshot_panel()))
+                    plugin.run_snapshot_daily()
+                    plugin._snapshot_task.assert_not_called()
+        plugin.run_snapshot_preview()
+        plugin._snapshot_task.assert_called_once_with(submit=False)
+
     def test_snapshot_switch_is_independent_and_opt_in(self):
         from unittest.mock import Mock
         plugin = CloudAdultStrm()
@@ -2496,6 +2546,7 @@ class TestReviewedSnapshots(unittest.TestCase):
         plugin.run_snapshot_preview()
         plugin._snapshot_task.assert_called_once_with(submit=False)
         plugin._snapshot_task.reset_mock()
+        self.assertIn("11:00～11:30 随机执行 · 按清单自动提交", str(plugin._snapshot_panel()))
         scheduled["CloudAdultStrm_snapshot"]()
         plugin._snapshot_task.assert_called_once_with(submit=True)
         plugin._snapshot_task.reset_mock()
