@@ -47,6 +47,7 @@ class AVdbClient:
         self.password = password or ""
         self._token = (token or "").strip()
         self.timeout = timeout
+        self.require_complete = False  # fail closed for snapshot comparisons only
 
     def _ensure_token(self, force_refresh: bool = False) -> str:
         if self._token and not force_refresh:
@@ -190,10 +191,14 @@ class AVdbClient:
         try:
             resp = self._request_json("GET", "/api/v1/articles/categories")
         except Exception:
+            if self.require_complete:
+                raise
             return list(DEFAULT_LTX_WEBSITES), []
 
         data = resp.get("data") if isinstance(resp, dict) else None
         if not isinstance(data, list):
+            if self.require_complete:
+                raise AVdbError("分类响应不完整")
             return list(DEFAULT_LTX_WEBSITES), []
 
         websites: List[str] = []
@@ -357,6 +362,8 @@ class AVdbClient:
                 )
                 succeeded += 1
             except Exception as exc:
+                if self.require_complete:
+                    raise
                 if first_err is None:
                     first_err = exc
         if succeeded == 0 and first_err is not None:
@@ -494,6 +501,8 @@ class AVdbClient:
                         break
                 succeeded += 1
             except Exception as exc:
+                if self.require_complete:
+                    raise
                 if first_err is None:
                     first_err = exc
         if succeeded == 0 and first_err is not None:

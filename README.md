@@ -27,7 +27,7 @@ https://github.com/ZACKLZ/MoviePilot-Plugins/
   <tbody>
     <tr>
       <td><img src="icons/CloudAdultStrm.png" width="24" height="24" align="absmiddle" alt="CloudAdultStrm" />&nbsp;<a href="plugins.v2/cloudadultstrm/README.md"><strong>115成人STRM管家</strong></a><br/><code>CloudAdultStrm</code></td>
-      <td align="center"><code>v2.1.14</code></td>
+      <td align="center"><code>v2.2.0</code></td>
       <td>免 FUSE 纯 WebDAV 云端清洗转移与空目录清理、Emby/Jellyfin 删片 4 重护栏联动清 115（批量洗版免熔断）、AVdb LTX 破解洗版（全库分类自动发现 + 智能退避接力 + 先立后破）、三端一致性巡检、独立渠道定向通知</td>
       <td align="center"><a href="plugins.v2/cloudadultstrm/README.md">查看文档</a></td>
     </tr>

@@ -5,13 +5,22 @@
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.1.14-2563eb)](../../package.v2.json)
+[![Version](https://img.shields.io/badge/Release-v2.2.0-2563eb)](../../package.v2.json)
 [![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
 [![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
 
 > 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（Yori（原 NGi）/ MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。
 > 用 **「视频全程不下盘、不上传，本地只读写轻量 STRM 与元数据」** 的全云端思路，彻底替代传统「下载到本地 → 本地整理刮削 → 重新上传网盘」的沉重流程，并打通 **云端清洗转移 → STRM 硬链刮削 → Emby 看完即删联动清 115 → AVdb LTX 破解洗版 → 三端一致性巡检** 的完整闭环。
+
+## Jasna-LTX 每日快照预演
+
+在 LTX 设置中选择「立即预演快照一次」或开启每日 11 点同步。两项默认关闭。需要配置 JP 成品库和 AVdb，只读预演结果显示在插件详情页。上方「立即洗版一次」是原有 AVdb 任务，仍按原演练开关决定是否提交。
+
+- 每次读取 [liqman/ltx-catalogue](https://github.com/liqman/ltx-catalogue) 的公开 CSV，优先使用 MoviePilot 系统代理。仅向 GitHub 请求固定文件，不上传媒体库番号，不访问 JavDB 或原站。
+- 在独立的 `ltx_snapshot.db` 保存番号、链接数量和最近一次比对结果。按 ETag 检查变更，更新会覆盖旧番号的空链接记录。网络异常、文件截断或数量异常时保留上次完整目录。
+- 只比较 JP 成品库的 STRM。排除已有 LTX、已提交或已完成、AVdb 已覆盖及不符合原洗版规则的番号。候选仅表示同番号存在格式有效的链接，未验证原站确认状态、资源版本和实际可下载性。
+- 预演无批次上限，不写入正式洗版队列，不下载、不清理旧文件。关闭每日同步不影响原有 AVdb 任务。
 
 ---
 
