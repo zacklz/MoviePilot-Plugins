@@ -5,9 +5,9 @@
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.4.2-2563eb)](../../package.v2.json)
+[![Version](https://img.shields.io/badge/Release-v2.4.3-2563eb)](../../package.v2.json)
 [![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
-[![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
+[![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E6%96%B0%E7%89%88%E9%AA%8C%E6%94%B6%E5%86%8D%E5%88%A0%E6%97%A7-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
 
 > 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（Yori（原 NGi）/ MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。
@@ -18,9 +18,9 @@
 在「LTX 破解洗版」页签中勾选 **「启用 Jasna-LTX 补充源」**（默认关闭），即可将开源目录 [liqman/ltx-catalogue](https://github.com/liqman/ltx-catalogue) 无缝并入统一的定时 / 手动 LTX 洗版引擎，并支持两种运行模式：
 
 - **双源互补模式（已配置 AVdb）**：AVdb 优先（`ltx` / `ltxjav` / 跨站 LTX 版块等），AVdb 未匹配到时自动由 `Jasna-LTX` 补位；所有任务统一经 AVdb 接口提交，保留完整 AVdb 下载记录。
-- **无 AVdb 独立模式（未配置 AVdb）**：无需额外部署 AVdb 与 PostgreSQL，直接以 `Jasna-LTX` 为数据源，通过插件内置的零依赖 CloudDrive2 gRPC-Web `AddOfflineFiles` 接口（间隔 2 秒防限流，地址与令牌留空自动复用 `CloudDrive2Notify` 配置）直推 115 离线下载，完整跑通扫库 → 离线 → 自动补 `-LTX` 转移 → 先立后破清老版。
+- **无 AVdb 独立模式（未配置 AVdb）**：无需额外部署 AVdb 与 PostgreSQL，直接以 `Jasna-LTX` 为数据源，通过插件内置的零依赖 CloudDrive2 gRPC-Web `AddOfflineFiles` 接口（间隔 2 秒防限流，地址与令牌留空自动复用 `CloudDrive2Notify` 配置）直推 115 离线下载，完整跑通扫库 → 离线 → 自动补 `-LTX` 转移 → 新版入库验收后再自动清理旧版。
 - **自动合规校验与条件缓存**：通过 ETag（`If-None-Match`）条件拉取固定 CSV 并缓存至 `ltx_snapshot.db`，不上传任何媒体库信息；仅接受格式合法的 `ed2k://` 或单 `btih` `magnet:` 且去重后**唯一无歧义**的链接；双源模式下若补充源拉取失败，自动降级仅跑 AVdb 主源。
-- **统一闭环与失败保护**：共用同一轮定时任务、单批上限、演练模式、洗版报告（来源为 `Jasna-LTX` 时自动标注）、`+2/+10/+30/+60/+120m` 智能接力搬运与先立后破旧版清理；若提交未获明确回执则标为 `REVIEW` 不盲目重试。
+- **统一闭环与失败保护**：共用同一轮定时任务、单批上限、演练模式、洗版报告（来源为 `Jasna-LTX` 时自动标注）、`+2/+10/+30/+60/+120m` 自动接力搬运与新版入库后再删旧版保护；若提交未获明确回执则标为 `REVIEW` 不盲目重试。
 - **CloudDrive2 离线失败自动拉黑**：开启「检查离线下载结果」后，每 2 分钟只读查询在途下载目录（有/无 AVdb 均可用）；确认 115 离线失败后保留旧版、按资源指纹拉黑失效链接并发通知，同番号的其他版本仍可继续洗版；也支持通过「确认离线失败的番号」手动补标。
 
 ---
@@ -55,8 +55,8 @@
 - **SQLite Inode 硬链索引打通反向闭环**：
   - 无论刮削器把成品库 `.strm` 重命名成什么样子（如 `ABC-123-UC.strm` → `ABC-123-LTX破解-C.strm`），它与 `local_inbox` 里的原 `.strm` 共享同一个底层 **Inode**；
   - Emby 看完点删除后，插件借由 Inode 索引 + 4 重安全护栏毫秒级反查出精准的 115 源文件并单文件删除，同时清理本地硬链 STRM。
-- **LTX 破解洗版「事件接力 + 智能退避」闭环**：
-  - 定时扫描 JP 成品库筛选可升级老片 → 自动推 AVdb 离线至 `cloud_staging` → 启动 **队列感知智能退避接力**（`+2m / +10m / +30m / +60m / +120m`，全部洗完自动提前收工，外加每 4 小时定时兜底）→ 搬运入库后刮削器替换旧 STRM → Emby 删旧事件秒级触发 `HANDED_OFF_TO_LTX` 验收新版并安全清理老版 115 源文件（先立后破）。
+- **LTX 破解洗版「自动接力 + 新版验收后再删旧版」闭环**：
+  - 定时扫描 JP 成品库筛选可升级老片 → 自动推送离线至 `cloud_staging` → 启动 **自动接力搬运**（`+2m / +10m / +30m / +60m / +120m`，全部洗完自动提前收工，外加每 4 小时定时兜底）→ 搬运入库后刮削器替换旧 STRM → Emby 删旧事件秒级触发 `HANDED_OFF_TO_LTX`，确认新版可用后再安全清理老版 115 源文件。
 
 | 维度 | 原先（下载本地 → 整理刮削 → 再上传） | 现在（CloudAdultStrm 全云端零落地） |
 |---|---|---|
@@ -65,7 +65,7 @@
 | **115 风控风险** | FUSE 挂载扫库/读取媒体信息易触发限流封控 | **零 FUSE、不读视频流**：纯 WebDAV 元操作（PROPFIND/MOVE/DELETE） |
 | **广告杂文件与空目录** | 手工删或带进刮削库污染海报墙 | **自动清洗 + 200MB 正片保护盾 + 4 锁空壳子目录清理** |
 | **看完删片清理网盘** | 删 Emby 不删 115，网盘越积越大 | **Webhook + Inode 反查 + 4 重防误删护栏**，自动单删 115 与硬链 STRM |
-| **老片升级 LTX 破解洗版** | 手动找源、手动下、手动删旧 | **全自动先立后破**：推送 → 智能退避搬运 → 删旧事件秒级验收清老 |
+| **老片升级 LTX 破解洗版** | 手动找源、手动下、手动删旧 | **全自动安全替换**：推送 → 自动接力搬运 → 新版入库验收后再删旧版 |
 
 ---
 
@@ -90,7 +90,7 @@ flowchart TB
         F -->|"校验通过 → 单删 115 源文件"| B
         F -->|"同步清理本地硬链 STRM"| C
         D -.->|"③ LTX 破解洗版<br/>推 AVdb + 智能退避接力"| A
-        E -.->|"洗版换新事件秒级接力<br/>先立后破清理老版"| B
+        E -.->|"新版入库事件触发<br/>验收无误后再删老版"| B
         C -.->|"④ 定时只读巡检 + 刷新索引"| G["健康巡检与审计看板"]
         D -.-> G
     end
@@ -164,7 +164,7 @@ flowchart TB
 ### 5. LTX 破解洗版（AVdb 联动）
 - **双引擎识别待升级老片**：自动区分 `已是 LTX 新版`、`老旧破解版`（按 Emby `DateCreated` / NFO `<dateadded>` 入库分界线筛选）与 `有码未破解`，全站检索 LTX 资源（优先中文字幕）并按历史去重限流推送。
 - **队列感知智能退避接力（v2.1.4）**：推送下载后自动预约 **`+2m / +10m / +30m / +60m / +120m`** 清洗转移接力，兼顾秒离快片与多部慢速离线大片；每轮触发前检查洗版队列，**一旦全部完成即自动提前收工**，零空转；超长尾由每 4 小时定时兜底。
-- **事件接力 + 先立后破**：新版入库后由 Emby 删旧事件秒级触发验收（要求新版 `.strm` 与有效 NFO 均就绪），确认无误后再精准清理老版成品、老硬链 STRM 及老 115 源文件（含老库直存单文件）。
+- **新版验收后再删旧版**：新版入库后由 Emby 删旧事件秒级触发验收（要求新版 `.strm` 与有效 NFO 均就绪），确认无误后再精准清理老版成品、老硬链 STRM 及老 115 源文件（含老库直存单文件）。
 
 ---
 

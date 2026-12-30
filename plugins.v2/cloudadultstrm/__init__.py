@@ -71,7 +71,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.4.2"
+    plugin_version = "2.4.3"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1800,7 +1800,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "自动扫描 JP 成品库中的有码老片与早期老破解片，支持「AVdb 全库主源 + Jasna-LTX 补充源」双源洗版，也支持不部署 AVdb 时直接通过 Jasna-LTX + CloudDrive2 独立离线洗版；推送后在 +2/+10/+30/+60/+120 分钟智能退避接力转移，新版入库后秒级验收并清理老版（先立后破）。",
+                                                            "text": "自动扫描 JP 成品库中的有码老片与早期老破解片，支持「AVdb 全库主源 + Jasna-LTX 补充源」双源洗版，也支持不部署 AVdb 时直接通过 Jasna-LTX + CloudDrive2 独立离线洗版；推送后在 +2/+10/+30/+60/+120 分钟自动接力转移，确认新版入库可用后再自动清理老版，避免误删。",
                                                         },
                                                     }
                                                 ],
@@ -1821,7 +1821,7 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_jasna_enabled", "label": "启用 Jasna-LTX 补充源"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 8, "class": "d-flex align-center"}, "content": [
-                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "配置了 AVdb 时作为补位源（AVdb 优先）；未配置 AVdb 时可独立运行并通过 CloudDrive2 直推 115 离线（仅接收唯一合规链接，共用失败拉黑与先立后破）。"},
+                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "配置了 AVdb 时作为补位源（AVdb 优先）；未配置 AVdb 时可独立运行并通过 CloudDrive2 直推 115 离线（仅接收唯一有效链接，同样支持下载失败自动拉黑，且确认新版入库后再删旧版）。"},
                                             ]},
                                             {"component": "VCol", "props": {"cols": 12, "class": "py-0"}, "content": [{"component": "VDivider"}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址（可选）", "placeholder": "http://192.168.1.100:8000", "hint": "留空时开启上方 Jasna-LTX 补充源即可通过 CloudDrive2 独立洗版", "persistent-hint": True}}]},
@@ -1844,7 +1844,7 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_censored", "label": "升级有码未破解老片"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_old_crack", "label": "升级老旧破解片（按入库分界线）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cleanup_old", "label": "新版入库后自动清理老版（先立后破）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cleanup_old", "label": "新版入库后自动清理老版"}}]},
                                         ],
                                     },
                                     {

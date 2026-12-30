@@ -8,7 +8,7 @@ Features:
      dates into REVIEW instead of blindly acting.
 - AVdb-only integration: checks AVdb LTX articles + AVdb LTX download history (zero duplicate pushes)
   and submits downloads straight into rule.cloud_staging (never drifts to stale paths!).
-- Build-before-break ("先立后破") old-version cleanup: ONLY cleans the old censored/old-crack
+- Safe replacement (verify new before deleting old / 新版入库验收后再删旧版): ONLY cleans the old censored/old-crack
   library STRM + inbox STRM + 115 source file AFTER verifying the new LTX version has landed in
   the library with a valid NFO!
 """
