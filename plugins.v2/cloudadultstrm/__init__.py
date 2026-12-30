@@ -73,7 +73,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.3.1"
+    plugin_version = "2.3.2"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1818,33 +1818,40 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_enabled", "label": "开启定时 LTX 洗版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_dry_run", "label": "演练模式（不真推不真删）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "立即洗版一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "AVdb 洗版一次"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 15 * * *"}}]},
                                         ],
                                     },
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "ltx_snapshot_daily", "label": "每日同步 Jasna-LTX 快照"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_now", "label": "立即预演快照一次（不下载、不清理）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "class": "pb-0"}, "content": [
+                                                {"component": "VDivider", "props": {"class": "mb-3"}},
+                                                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": "Jasna-LTX 快照"},
+                                            ]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "ltx_snapshot_daily", "label": "每日同步快照"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_now", "label": "立即预演一次"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                                                 {"component": "VTextField", "props": {
                                                     "model": "snapshot_time", "label": "快照开始时间", "type": "time",
-                                                    "step": 60, "hint": "按 MoviePilot 所在时区，每天执行一次", "persistent-hint": True,
+                                                    "step": 60, "hint": "按 MoviePilot 时区", "persistent-hint": True,
                                                 }},
                                             ]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                                                 {"component": "VTextField", "props": {
-                                                    "model": "snapshot_jitter_minutes", "label": "最大随机延迟（分钟）",
+                                                    "model": "snapshot_jitter_minutes", "label": "最大随机延迟",
                                                     "type": "number", "min": 1, "max": MAX_SNAPSHOT_JITTER_MINUTES, "step": 1,
-                                                    "hint": "1～180 分钟。每个实例每天独立随机延后，手动操作不等待。", "persistent-hint": True,
+                                                    "suffix": "分钟", "hint": "1～180 分钟，每天独立随机", "persistent-hint": True,
                                                 }},
                                             ]},
-                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "手动预演不下载。每日同步仅在开启自动提交后按清单洗版。正式提交使用 AVdb 下载器并沿用原洗版的批量、验收及旧版清理设置。演练模式下禁止提交。"}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_enabled", "label": "允许快照正式洗版（仅限已核对版本）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_submit", "label": "立即提交快照洗版一次（真实下载）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_auto", "label": "每日同步后自动提交已核对版本（真实下载）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "snapshot_reviews", "label": "已核对版本清单", "rows": 3, "hint": "每行一个番号、空格和链接 SHA-256。空清单不提交，变更链接需重新核对。", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_enabled", "label": "启用快照洗版"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "run_snapshot_submit", "label": "立即洗版一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "snapshot_auto", "label": "同步后自动洗版"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "class": "pt-0"}, "content": [
+                                                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "预演仅展示结果，洗版仅下载已核对版本，沿用原有洗版设置。"},
+                                            ]},
+                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "snapshot_reviews", "label": "已核对版本清单", "rows": 3, "hint": "每行填写番号和链接 SHA-256，用空格分隔。", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "class": "py-0"}, "content": [{"component": "VDivider"}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址", "placeholder": "http://192.168.1.100:8000", "hint": "仅联动 AVdb 查询 LTX 源与推送下载", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_user", "label": "AVdb 账号"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_pass", "label": "AVdb 密码", "type": "password"}}]},
