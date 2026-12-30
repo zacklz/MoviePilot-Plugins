@@ -2473,6 +2473,77 @@ class TestReviewedSnapshots(unittest.TestCase):
         self.assertNotIn("movie_id",kw["body"])
         self.assertEqual(kw["body"]["save_path"],"/JP")
 
+    def test_failed_link_is_blocked_but_reviewed_replacement_can_submit(self):
+        report = self.compare(submit=True)
+        code = report["batch"]["submitted"][0]
+        original = self.links[code][0]
+        identity = self.snap.file_id(original)
+        row = self.store.get(code)
+        self.assertFalse(self.store.mark_download_failed(code, identity, "wrong timestamp"))
+        self.assertTrue(self.store.mark_download_failed(code, identity, row["submitted_at"]))
+        self.assertFalse(self.store.mark_download_failed(code, identity, row["submitted_at"]))
+        self.assertEqual(self.store.get(code)["status"], "DOWNLOAD_FAILED")
+        self.assertNotIn(code, self.compare()["ready"])
+        alias = original.replace(".mp4", "-alternate.mp4")
+        self.links[code] = [alias]
+        self.approved[code] = self.snap.digest(alias)
+        self.assertNotIn(code, self.compare()["ready"])
+        replacement = "ed2k://|file|replacement.mp4|100|" + "f" * 32 + "|/"
+        self.links[code] = [original, replacement]
+        self.assertNotIn(code, self.compare()["ready"])
+        self.approved[code] = self.snap.digest(replacement)
+        self.assertIn(code, self.compare()["ready"])
+        self.assertIn(code, self.compare(submit=True)["batch"]["submitted"])
+        self.assertEqual(self.store.get(code)["resource_id"], self.snap.file_id(replacement))
+        self.assertEqual(self.store.failed_download_ids(), {identity})
+
+    def test_offline_monitor_matches_resource_and_notifies_once(self):
+        from datetime import datetime
+        from unittest.mock import Mock
+        from cloudadultstrm.offline_download import download_failed
+        plugin = CloudAdultStrm()
+        plugin.get_data_path = lambda: self.root
+        plugin._ltx_store = self.store
+        plugin._rules = self.up.rules
+        plugin._send_notify = Mock()
+        code = self.compare(submit=True)["batch"]["submitted"][0]
+        row = self.store.get(code)
+        identity = row["resource_id"]
+        ts = datetime.fromisoformat(row["submitted_at"]).timestamp()
+        client = Mock()
+        plugin._build_offline_client = Mock(return_value=client)
+        client.list_by_path.return_value = {identity: [(ts - 100, 3), (ts, 1)]}
+        self.assertFalse(download_failed(client.list_by_path.return_value, identity, row["submitted_at"]))
+        plugin.run_ltx_download_check()
+        self.assertEqual(self.store.get(code)["status"], "SUBMITTED")
+        plugin._send_notify.assert_not_called()
+        client.list_by_path.return_value = {identity: [(ts, 3)]}
+        plugin.run_ltx_download_check()
+        plugin.run_ltx_download_check()
+        self.assertEqual(self.store.get(code)["status"], "DOWNLOAD_FAILED")
+        plugin._send_notify.assert_called_once()
+        self.assertIn(code, plugin._send_notify.call_args.args[1])
+
+    def test_snapshot_live_result_sends_report_but_preview_is_quiet(self):
+        from unittest.mock import Mock, patch
+        plugin = CloudAdultStrm()
+        plugin.get_data_path = lambda: self.root
+        plugin._build_avdb = Mock(return_value=self.client)
+        plugin._build_ltx_upgrader = Mock(return_value=self.up)
+        plugin._ltx_store = self.store
+        plugin._send_notify = Mock()
+        result = {"source": "updated", "scanned": 3, "extra": 3,
+                  "batch": {"submitted": ["AAA-101"], "review": ["BBB-102"]}}
+        with patch.object(self.snap, "run_snapshot", return_value=result):
+            plugin._snapshot_task(submit=False)
+            plugin._send_notify.assert_not_called()
+            plugin._snapshot_task(submit=True)
+        plugin._send_notify.assert_called_once()
+        title, body = plugin._send_notify.call_args.args
+        self.assertIn("Jasna-LTX 洗版报告", title)
+        self.assertIn("AVdb 已受理 1 部", body)
+        self.assertIn("BBB-102", body)
+
     def test_daily_snapshot_schedule_and_form(self):
         from unittest.mock import patch
         plugin = CloudAdultStrm()

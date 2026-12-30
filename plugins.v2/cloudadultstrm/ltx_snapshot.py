@@ -1,7 +1,6 @@
 """JP catalogue preview and separately authorized, version-pinned submissions."""
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
 import io
@@ -12,16 +11,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from .offline_download import BTIH, ED2K, file_id
+from .avdb_client import AVdbClient
 from .inode_index import derive_cloud_media_root, parse_cloud_path_from_strm
 from .ltx_upgrader import classify_movie_version
 
 SOURCE = "https://raw.githubusercontent.com/liqman/ltx-catalogue/main/data/ltx_catalogue.csv"
 LIMIT = 32 * 1024 * 1024
-ED2K = re.compile(r"ed2k://\|file\|[^|]+\|[1-9]\d*\|[a-f0-9]{32}\|(?:[^/]*\|)?/", re.I)
-BTIH = re.compile(r"urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})", re.I)
 
 
 def valid_link(text):
@@ -98,7 +98,9 @@ def preview(upgrader, catalogue, articles, downloaded):
     """Read library and queue only. Do not call run(), finalize, rebuild or upsert."""
     if not upgrader.rules or not articles:
         raise ValueError("JP library or AVdb comparison missing")
-    avdb = {key(c) for c in articles}
+    blocked = upgrader.store.failed_download_ids()
+    avdb = {key(code) for code, group in articles.items()
+            if any(file_id(str(article.get("magnet") or "").strip()) not in blocked for article in group)}
     history = {key(c) for c in downloaded}
     groups = {}
     for rule in upgrader.rules:
@@ -166,6 +168,18 @@ def last_report(path):
         db.close()
 
 
+def submitted_claims(path):
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        try:
+            return dict(db.execute("SELECT code,file_id FROM snapshot_claims WHERE state='SUBMITTED'"))
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return {}
+            raise
+
+
 def run_preview(db, upgrader, proxies=None, *, approved=None):
     return run_snapshot(db, upgrader, proxies, approved=approved, submit=False)
 
@@ -178,13 +192,15 @@ def run_snapshot(db, upgrader, proxies=None, *, approved, submit):
     if submit and mode != "updated":
         raise ValueError("fresh snapshot required")
     client = upgrader.avdb
+    if isinstance(client, AVdbClient):
+        client.failed_download_ids = upgrader.store.failed_download_ids()
     keywords = upgrader.ltx_search_kw
     articles = client.list_ltx_articles(ltx_keywords=keywords)
     downloaded = client.list_ltx_downloaded_numbers(ltx_keywords=keywords)
     report = preview(upgrader, catalogue, articles, downloaded)
     report.update(source=mode, updated=updated, avdb_codes=len(articles), history_codes=len(downloaded))
     if approved and mode == "updated":
-        ready = reviewed_plan(db, report, links, approved, articles)
+        ready = reviewed_plan(db, report, links, approved, articles, upgrader.store.failed_download_ids())
         report["ready"] = list(ready)
         if submit:
             result = submit_reviewed(db, upgrader, ready)
@@ -215,34 +231,19 @@ def approvals(text):
     return approved
 
 
-def file_id(link):
-    """Normalize the file identifier for alias detection, not the filename."""
-    if ED2K.fullmatch(link):
-        return "ed2k:" + link.split("|")[4].lower()
-    if link.lower().startswith("magnet:?"):
-        q = urllib.parse.parse_qs(link.split("?", 1)[1])
-        ids = [v[9:] for v in q.get("xt", []) if BTIH.fullmatch(v)]
-        if len(ids) == 1:
-            h = ids[0]
-            if len(h) == 32:
-                h = base64.b32decode(h.upper()).hex()
-            return "btih:" + h.lower()
-    return ""
-
-
 def digest(link):
     return hashlib.sha256(link.encode("utf-8")).hexdigest()
 
 
-def reviewed_plan(db, report, links, approved, articles):
+def reviewed_plan(db, report, links, approved, articles, blocked):
     """A stale preview or a changed URL can never authorize a submission."""
     if report["source"] != "updated":
         raise ValueError("fresh snapshot required")
     db.execute("CREATE TABLE IF NOT EXISTS snapshot_claims("
                "file_id TEXT PRIMARY KEY, code TEXT UNIQUE, state TEXT NOT NULL)")
     busy = dict(db.execute("SELECT file_id,code FROM snapshot_claims"))
-    seen = set(busy)
-    claimed = set(busy.values())
+    seen = set(busy) | blocked
+    claimed = {code for resource, code in busy.items() if resource not in blocked}
     for group in articles.values():
         for art in group:
             identity = file_id(str(art.get("magnet") or "").strip())
@@ -253,7 +254,7 @@ def reviewed_plan(db, report, links, approved, articles):
         code = item["code"]
         if item["result"] not in ("old_crack", "censored") or item["files"] != 1:
             continue
-        choices = links.get(code, [])
+        choices = [link for link in links.get(code, []) if file_id(link) not in blocked]
         if len(choices) != 1 or code in claimed:
             continue
         link = choices[0]
@@ -277,12 +278,13 @@ def submit_reviewed(db, upgrader, ready):
             if code in ready:
                 for path in files:
                     current.setdefault(code, {})[path] = rule
+    blocked = upgrader.store.failed_download_ids()
     result = {"submitted": [], "review": [], "skipped": []}
     for code, (identity, link, reason) in ready.items():
         if len(result["submitted"]) >= upgrader.batch_limit:
             break
         files = current.get(code, {})
-        if len(files) != 1 or (upgrader.store.get(code) or {}).get("status") in (
+        if identity in blocked or len(files) != 1 or (upgrader.store.get(code) or {}).get("status") in (
                 "SUBMITTED", "COMPLETED", "REVIEW"):
             result["skipped"].append(code)
             continue
@@ -305,6 +307,10 @@ def submit_reviewed(db, upgrader, ready):
                       old_inbox_path=old.get("inbox_path") or "", old_cloud_path=cloud,
                       avdb_title=f"{code} Jasna-LTX")
         with db:
+            prior = db.execute("SELECT file_id FROM snapshot_claims WHERE code=?", (code,)).fetchone()
+            if prior and prior[0] in blocked:
+                db.execute("DELETE FROM snapshot_claims WHERE code=? AND file_id=? AND state='SUBMITTED'",
+                           (code, prior[0]))
             created = db.execute("INSERT OR IGNORE INTO snapshot_claims VALUES (?,?,'PENDING')",
                                  (identity, code)).rowcount
         if not created:
@@ -318,7 +324,7 @@ def submit_reviewed(db, upgrader, ready):
             with db:
                 db.execute("UPDATE snapshot_claims SET state='REVIEW' WHERE file_id=?", (identity,))
             break
-        upgrader.store.upsert(**record, status="SUBMITTED", submitted_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        upgrader.store.upsert(**record, status="SUBMITTED", resource_id=identity, submitted_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                               detail="Jasna-LTX 已获 AVdb 提交回执，等待入库")
         with db:
             db.execute("UPDATE snapshot_claims SET state='SUBMITTED' WHERE file_id=?", (identity,))

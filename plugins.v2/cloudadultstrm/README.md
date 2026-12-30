@@ -5,7 +5,7 @@
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.3.2-2563eb)](../../package.v2.json)
+[![Version](https://img.shields.io/badge/Release-v2.3.3-2563eb)](../../package.v2.json)
 [![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
 [![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
@@ -33,6 +33,14 @@
 3. 关闭洗版演练模式后，单独勾选「立即洗版一次」并保存。沿用 AVdb 下载器、JP 暂存目录、单批上限和入库验收设置。若开启旧版清理，新版入库并通过验收后会按现有规则清理旧文件。
 
 仅接受实时快照中与清单指纹一致、只有一个链接且只有一个本地版本的候选。快照不可用、AVdb 查询失败或清单为空时不提交。按文件标识和番号防重复。未获得明确成功回执时停止本批，先核对 AVdb 和下载器记录。快照提交记录保存在插件数据目录的 `ltx_snapshot.db`，勿通过清空数据库重试。
+
+### 通知与离线失败
+
+正式快照任务结束时按插件的通知渠道发送报告。AVdb 受理后还需等待下载和入库。
+
+使用 CloudDrive2 下载器时，可开启「检查离线下载结果」。CloudDrive2 地址和令牌可以独立填写，也可以同时留空并使用 MoviePilot v3 中 CloudDrive2Notify 的连接设置。每两分钟查询有在途任务的下载目录。旧版 Jasna-LTX 提交可用已有台账关联，旧版 AVdb 提交如果没保存链接标识则无法自动关联。
+
+确认 115 离线失败后，插件保留旧版，记录下载失败并按配置发通知。同一资源的链接变体都会排除，同番号的其他 AVdb 资源仍可洗版。快照的新链接仍需核对并更新本地指纹。若失败记录已从 115 消失，可在确认失败后填写一次「确认离线失败的番号」。仅缺少离线记录或查询失败时会保留原状态。
 
 ---
 

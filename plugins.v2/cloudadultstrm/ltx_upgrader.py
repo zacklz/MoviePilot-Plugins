@@ -28,6 +28,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from .avdb_client import AVdbClient
 from .inode_index import InodeIndex, derive_cloud_media_root, parse_cloud_path_from_strm
 from .models import ZoneRule
+from .offline_download import resource_identity
 from .sanitizer import parse_code
 from .webdav import WebDAVClient
 
@@ -262,6 +263,35 @@ class LtxUpgradeStore:
                 "CREATE INDEX IF NOT EXISTS idx_ltx_status ON ltx_upgrades(status)"
             )
 
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(ltx_upgrades)")}
+            if "resource_id" not in columns:
+                con.execute("ALTER TABLE ltx_upgrades ADD COLUMN resource_id TEXT NOT NULL DEFAULT ''")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS failed_ltx_downloads ("
+                "resource_id TEXT PRIMARY KEY, code TEXT NOT NULL)"
+            )
+
+    def failed_download_ids(self) -> Set[str]:
+        with self._lock, self._connect() as con:
+            return {row["resource_id"] for row in con.execute("SELECT resource_id FROM failed_ltx_downloads")}
+
+    def failed_download_codes(self) -> Set[str]:
+        with self._lock, self._connect() as con:
+            return {row["code"] for row in con.execute("SELECT DISTINCT code FROM failed_ltx_downloads")}
+
+    def mark_download_failed(self, code: str, identity: str, submitted_at: str) -> bool:
+        if not identity or not submitted_at:
+            return False
+        with self._lock, self._connect() as con:
+            changed = con.execute(
+                "UPDATE ltx_upgrades SET status='DOWNLOAD_FAILED', detail=?, updated_at=? "
+                "WHERE code=? AND status='SUBMITTED' AND submitted_at=? AND resource_id IN ('',?)",
+                ("115 离线下载失败，已排除此资源，等待其他版本", time.time(), code, submitted_at, identity),
+            ).rowcount
+            if changed:
+                con.execute("INSERT OR IGNORE INTO failed_ltx_downloads VALUES (?,?)", (identity, code))
+            return bool(changed)
+
     def get(self, code: str) -> Optional[dict]:
         with self._lock, self._connect() as con:
             row = con.execute(
@@ -284,6 +314,7 @@ class LtxUpgradeStore:
         submitted_at: str = "",
         completed_at: str = "",
         detail: str = "",
+        resource_id: str = "",
     ) -> None:
         now = time.time()
         with self._lock, self._connect() as con:
@@ -291,8 +322,8 @@ class LtxUpgradeStore:
                 """
                 INSERT INTO ltx_upgrades
                     (code, zone_name, reason, status, old_library_path, old_inbox_path,
-                     old_cloud_path, avdb_tid, avdb_title, submitted_at, completed_at, detail, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     old_cloud_path, avdb_tid, avdb_title, submitted_at, completed_at, detail, updated_at, resource_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code) DO UPDATE SET
                     zone_name=excluded.zone_name,
                     reason=excluded.reason,
@@ -305,7 +336,8 @@ class LtxUpgradeStore:
                     submitted_at=COALESCE(NULLIF(excluded.submitted_at, ''), ltx_upgrades.submitted_at),
                     completed_at=COALESCE(NULLIF(excluded.completed_at, ''), ltx_upgrades.completed_at),
                     detail=excluded.detail,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    resource_id=CASE WHEN excluded.status='SUBMITTED' THEN excluded.resource_id ELSE ltx_upgrades.resource_id END
                 """,
                 (
                     code.upper(),
@@ -321,6 +353,7 @@ class LtxUpgradeStore:
                     completed_at,
                     detail,
                     now,
+                    resource_id,
                 ),
             )
 
@@ -745,6 +778,10 @@ class LtxUpgrader:
             self._log("[LTX] 未配置 AVdb 连接信息，跳过 LTX 洗版扫描")
             return report
 
+        blocked = self.store.failed_download_ids()
+        failed_codes = self.store.failed_download_codes() if blocked else set()
+        if isinstance(self.avdb, AVdbClient):
+            self.avdb.failed_download_ids = blocked
         # Fetch LTX articles & download history across ALL AVdb sites by keyword (ltx + sehuatang + x1080x...)
         try:
             ltx_articles = self.avdb.list_ltx_articles(ltx_keywords=self.ltx_search_kw)
@@ -772,7 +809,15 @@ class LtxUpgrader:
             for code, strms in sorted(by_code.items()):
                 if self._is_excluded_prefix(code):
                     continue
-                if code not in ltx_articles:
+                candidates = ltx_articles.get(code) or []
+                if blocked:
+                    allowed = []
+                    for article in candidates:
+                        identity = resource_identity(article.get("magnet") or "")
+                        if identity not in blocked and (identity or code not in failed_codes):
+                            allowed.append(article)
+                    candidates = allowed
+                if not candidates:
                     continue
 
                 # Skip if already tracked in active/finished state
@@ -846,7 +891,7 @@ class LtxUpgrader:
                     )
 
                 report.candidates_found += 1
-                art = ltx_articles[code][0]
+                art = candidates[0]
                 meta = read_movie_nfo_meta(primary_strm, code=code)
                 upgrade_label = "老破解 → LTX" if reason == "old_crack" else "有码 → LTX"
                 idx_entry = self.index.lookup_by_library_path(str(primary_strm)) or {}
@@ -924,6 +969,7 @@ class LtxUpgrader:
                         zone_name=rule.name,
                         reason=reason,
                         status="SUBMITTED",
+                        resource_id=resource_identity(art.get("magnet") or ""),
                         old_library_path=str(primary_strm),
                         old_inbox_path=old_inbox,
                         old_cloud_path=old_cloud,

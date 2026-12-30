@@ -9,6 +9,8 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
+from .offline_download import resource_identity
+
 
 class AVdbError(RuntimeError):
     """Raised when an AVdb API call fails."""
@@ -47,6 +49,7 @@ class AVdbClient:
         self.password = password or ""
         self._token = (token or "").strip()
         self.timeout = timeout
+        self.failed_download_ids: Set[str] = set()
         self.require_complete = False  # fail closed for snapshot comparisons only
 
     def _ensure_token(self, force_refresh: bool = False) -> str:
@@ -480,6 +483,11 @@ class AVdbClient:
                     for item in items:
                         status = str(item.get("status") or "").strip().lower()
                         if status and status not in accepted_statuses:
+                            continue
+                        if self.failed_download_ids and any(
+                            resource_identity(str(item.get(field) or "")) in self.failed_download_ids
+                            for field in ("resource_url", "resource_key", "magnet")
+                        ):
                             continue
                         website = str(item.get("website") or "")
                         title = str(item.get("title") or "")

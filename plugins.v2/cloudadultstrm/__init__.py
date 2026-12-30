@@ -53,6 +53,7 @@ from .ltx_upgrader import (
     read_movie_nfo_meta,
 )
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
+from .offline_download import OfflineDownloadClient, download_failed
 from .organizer import CloudOrganizer
 from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
@@ -73,7 +74,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.3.2"
+    plugin_version = "2.3.3"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -142,6 +143,9 @@ class CloudAdultStrm(_PluginBase):
     _ltx_store: Optional[LtxUpgradeStore] = None
     _deleter: Optional[SafeCloudDeleter] = None
     _organize_lock = threading.Lock()
+    _ltx_cd2_check = False
+    _ltx_cd2_url = ""
+    _ltx_cd2_token = ""
     _snapshot_daily = False
     _snapshot_schedule: Optional[Tuple[int, int, int]] = None
     _snapshot_enabled = False
@@ -192,6 +196,9 @@ class CloudAdultStrm(_PluginBase):
         self._inspect_only_on_issue = bool(config.get("inspect_only_on_issue", True))
 
         # Module 4 (v2.0): AVdb LTX Crack Upgrader
+        self._ltx_cd2_check = config.get("ltx_cd2_check") is True
+        self._ltx_cd2_url = (config.get("ltx_cd2_url") or "").strip()
+        self._ltx_cd2_token = (config.get("ltx_cd2_token") or "").strip()
         self._snapshot_auto = config.get("snapshot_auto") is True
         self._snapshot_enabled = config.get("snapshot_enabled") is True
         self._snapshot_reviews = (config.get("snapshot_reviews") or "").strip()
@@ -248,6 +255,15 @@ class CloudAdultStrm(_PluginBase):
         run_ltx_now = bool(config.get("run_ltx_now", False))
         run_snapshot = bool(config.get("run_snapshot_now", False))
         run_submit = config.get("run_snapshot_submit") is True
+        failed_code = str(config.get("ltx_confirm_failed") or "").strip().upper()
+        if failed_code:
+            config["ltx_confirm_failed"] = ""
+            config["run_ltx_now"] = config["run_snapshot_submit"] = False
+            config["run_snapshot_now"] = config["run_organize_now"] = False
+            config["run_inspect_now"] = config["run_rebuild_index_now"] = False
+            self.update_config(config)
+            self._confirm_ltx_download_failure(failed_code)
+            return
         if run_org_now or run_idx_now or run_ins_now or run_ltx_now or run_snapshot or run_submit:
             config["run_snapshot_submit"] = False
             config["run_snapshot_now"] = False
@@ -1097,6 +1113,14 @@ class CloudAdultStrm(_PluginBase):
                 "func": self.run_snapshot_daily if live else self.run_snapshot_preview,
                 "kwargs": {},
             })
+        if self._ltx_enabled and self._ltx_cd2_check and self._avdb_downloader.lower() == "clouddrive":
+            services.append({
+                "id": "CloudAdultStrm_ltx_download_status",
+                "name": "115成人STRM · 洗版离线状态",
+                "trigger": CronTrigger.from_crontab("*/2 * * * *"),
+                "func": self.run_ltx_download_check,
+                "kwargs": {},
+            })
         return services
 
     def _has_pending_ltx_submissions(self) -> bool:
@@ -1197,6 +1221,105 @@ class CloudAdultStrm(_PluginBase):
         finally:
             self._ltx_lock.release()
 
+    def _build_offline_client(self) -> Optional[OfflineDownloadClient]:
+        url, token = self._ltx_cd2_url, self._ltx_cd2_token
+        if not url and not token:
+            try:
+                from app.runtime.extensions.plugin.manager import PluginManager
+                cd2 = PluginManager().get_plugin_config("CloudDrive2Notify") or {}
+                url, token = cd2.get("cd2_url"), cd2.get("cd2_api_token")
+            except ImportError:
+                pass
+        if not url or not token:
+            return None
+        return OfflineDownloadClient(url, token)
+
+    def run_ltx_download_check(self) -> None:
+        if not self._ltx_store or not self._ltx_lock.acquire(blocking=False):
+            return
+        failed = []
+        try:
+            pending = self._ltx_store.list_by_status("SUBMITTED")
+            if not pending:
+                return
+            # v2.3.2 snapshot rows predate the resource_id column. Their exact links
+            # can still be matched using the original claims in the snapshot ledger.
+            path = Path(self.get_data_path()) / "ltx_snapshot.db"
+            claims = ltx_snapshot.submitted_claims(path)
+            by_zone = {}
+            for row in pending:
+                identity = row.get("resource_id")
+                if not identity and row["avdb_title"] == f'{row["code"]} Jasna-LTX':
+                    identity = claims.get(row["code"])
+                if identity:
+                    by_zone.setdefault(row["zone_name"], []).append((row, identity))
+            if not by_zone:
+                return
+            client = self._build_offline_client()
+            if not client:
+                logger.warning("[CloudAdultStrm] 洗版离线状态查询缺少 CloudDrive2 配置")
+                return
+            for rule in self._rules:
+                records = by_zone.get(rule.name)
+                if not records:
+                    continue
+                try:
+                    tasks = client.list_by_path(rule.cloud_staging)
+                except Exception as exc:
+                    logger.warning(f"[CloudAdultStrm] CloudDrive2 离线状态查询失败 ({type(exc).__name__})")
+                    continue
+                for row, identity in records:
+                    code, submitted_at = row["code"], row["submitted_at"]
+                    if download_failed(tasks, identity, submitted_at):
+                        if self._ltx_store.mark_download_failed(code, identity, submitted_at):
+                            failed.append(code)
+            if failed:
+                self._notify_ltx_download_failures(failed)
+        finally:
+            self._ltx_lock.release()
+
+    def _confirm_ltx_download_failure(self, code: str) -> None:
+        if not self._enabled or not self._ltx_enabled or not self._ltx_store:
+            return
+        if not re.fullmatch(r"[A-Z0-9]+-[0-9]+", code):
+            logger.warning("[CloudAdultStrm] 确认离线失败时需要填写有效番号")
+            return
+        with self._ltx_lock:
+            row = self._ltx_store.get(code)
+            if not row or row["status"] != "SUBMITTED":
+                logger.info("[CloudAdultStrm] 番号没有在途任务，无需标记")
+                return
+            identity = row.get("resource_id")
+            if not identity and row["avdb_title"] == f"{code} Jasna-LTX":
+                path = Path(self.get_data_path()) / "ltx_snapshot.db"
+                identity = ltx_snapshot.submitted_claims(path).get(code)
+            if not identity:
+                logger.warning("[CloudAdultStrm] 在途任务缺少资源标识，无法排除具体链接")
+                return
+            if self._ltx_store.mark_download_failed(code, identity, row["submitted_at"]):
+                self._notify_ltx_download_failures([code])
+
+    def _notify_ltx_download_failures(self, codes: List[str]) -> None:
+        names = "、".join(codes[:20])
+        if len(codes) > 20:
+            names += f" 等 {len(codes)} 部"
+        self._send_notify(
+            "115成人STRM管家 · 洗版下载失败",
+            f"115 离线下载失败 {len(codes)} 部\n{names}\n已排除失败资源。原版保留，后续继续匹配其他版本。",
+        )
+
+    def _notify_snapshot_submission(self, batch: dict, followup: bool) -> None:
+        submitted, review = batch["submitted"], batch["review"]
+        lines = [f"AVdb 已受理 {len(submitted)} 部，需核对 {len(review)} 部"]
+        if submitted:
+            lines.append("、".join(submitted[:20]) + (f" 等 {len(submitted)} 部" if len(submitted) > 20 else ""))
+            lines.append("等待离线下载和入库验收。")
+        if review:
+            lines.append(f"未获明确回执 {'、'.join(review)}，已暂停本批。")
+        if followup:
+            lines.append("已安排后续云端整理。")
+        self._send_notify("115成人STRM管家 · Jasna-LTX 洗版报告", "\n".join(lines))
+
     def _snapshot_task(self, *, submit: bool) -> Optional[dict]:
         if not self._snapshot_lock.acquire(blocking=False):
             logger.info("[CloudAdultStrm] 每日快照任务正在运行，跳过重复触发")
@@ -1230,8 +1353,10 @@ class CloudAdultStrm(_PluginBase):
             if submit:
                 batch = report["batch"]
                 count = len(batch["submitted"])
-                if count and self._organize_enabled:
+                followup = bool(count and self._organize_enabled)
+                if followup:
                     self._schedule_post_ltx_organize(count)
+                self._notify_snapshot_submission(batch, followup)
                 logger.info(f"[CloudAdultStrm] 已提交快照 {count} 部，需核对 {len(batch['review'])} 部")
                 if batch["review"]:
                     logger.warning("[CloudAdultStrm] 快照未获成功回执，已停止本批，请核对下载器")
@@ -1241,6 +1366,8 @@ class CloudAdultStrm(_PluginBase):
             return report
         except Exception as exc:
             logger.error(f"[CloudAdultStrm] 快照任务未完成，请核对台账 ({type(exc).__name__})")
+            if submit:
+                self._send_notify("115成人STRM管家 · Jasna-LTX 洗版异常", "本次任务中断，请查看插件台账和下载器。")
             raise RuntimeError(f"快照任务失败 ({type(exc).__name__})") from None
         finally:
             self._snapshot_lock.release()
@@ -1861,6 +1988,15 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cd2_check", "label": "检查离线下载结果"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cd2_url", "label": "CloudDrive2 地址", "hint": "地址与令牌留空时使用 CloudDrive2Notify 的配置", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cd2_token", "label": "CloudDrive2 令牌", "type": "password"}}]},
+                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextField", "props": {"model": "ltx_confirm_failed", "label": "确认离线失败的番号", "hint": "仅填写已核实失败的在途番号。保存后排除对应资源。", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_censored", "label": "升级有码未破解老片"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_old_crack", "label": "升级老旧破解片（按入库分界线）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cleanup_old", "label": "新版入库后自动清理老版（先立后破）"}}]},
@@ -1957,6 +2093,10 @@ class CloudAdultStrm(_PluginBase):
             "run_snapshot_submit": False,
             "run_snapshot_now": False,
             "ltx_snapshot_daily": False,
+            "ltx_cd2_check": False,
+            "ltx_cd2_url": "",
+            "ltx_cd2_token": "",
+            "ltx_confirm_failed": "",
             "snapshot_time": DEFAULT_SNAPSHOT_TIME,
             "snapshot_jitter_minutes": DEFAULT_SNAPSHOT_JITTER_MINUTES,
         }
@@ -2438,7 +2578,7 @@ class CloudAdultStrm(_PluginBase):
         candidate = int(counts.get("CANDIDATE", 0) or 0)
         submitted = int(counts.get("SUBMITTED", 0) or 0)
         review = int(counts.get("REVIEW", 0) or 0)
-        failed = int(counts.get("FAILED", 0) or 0)
+        failed = int(counts.get("FAILED", 0) or 0) + int(counts.get("DOWNLOAD_FAILED", 0) or 0)
         if completed > 0:
             chips.append(cls._stat_chip(f"已完成 {completed}", "success"))
         if candidate > 0:
@@ -2944,6 +3084,7 @@ class CloudAdultStrm(_PluginBase):
             "COMPLETED": ("已完成洗版", "success"),
             "REVIEW": ("需人工复核", "warning"),
             "FAILED": ("推送失败", "error"),
+            "DOWNLOAD_FAILED": ("离线下载失败", "error"),
             "SKIPPED": ("已跳过", "default"),
         }
         if last_ltx or ltx_history_rows or ltx_candidate_rows:
