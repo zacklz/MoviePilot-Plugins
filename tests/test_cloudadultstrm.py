@@ -1585,6 +1585,17 @@ class TestPluginV217Dashboard(unittest.TestCase):
         self.assertEqual(len(cur), 1)
         self.assertEqual(cur[0]["action"], "MOVE_OK")
 
+        # Manual cleanup of leftover file: clean empty scan prunes SKIP_EXISTS only for scanned zones
+        plugin._append_organize_audit([
+            dict(skip_rec, zone="JP:JP"),
+            dict(skip_rec, zone="EN:EN", src="/115open/云下载/9KG/EN/x.mp4", dest="/115open/media/9KG/9KG_input/EN/x.mp4"),
+        ])
+        self.assertEqual(sum(1 for r in store["organize_audit"] if r["action"] == "SKIP_EXISTS"), 2)
+        plugin._append_organize_audit([], prune_resolved_skips=True, scanned_zones={"JP:JP"})
+        rem_skips = [r for r in store["organize_audit"] if r["action"] == "SKIP_EXISTS"]
+        self.assertEqual(len(rem_skips), 1)
+        self.assertEqual(rem_skips[0]["zone"], "EN:EN")
+
         # 3) Legacy v2.1.7 uncompacted DB rows render cleanly in get_page() without mutating input
         legacy_audit = [
             {"time": "2026-12-14 15:32:19", "action": "DEL_EMPTY_DIR", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX", "dest": "", "detail": "清理残留空文件夹"},

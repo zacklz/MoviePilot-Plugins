@@ -71,7 +71,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.4.1"
+    plugin_version = "2.4.2"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -517,8 +517,14 @@ class CloudAdultStrm(_PluginBase):
             result.extend(cls._compact_organize_run_events(batches[bk]))
         return result
 
-    def _append_organize_audit(self, events: List[dict]) -> None:
-        if not events:
+    def _append_organize_audit(
+        self,
+        events: List[dict],
+        *,
+        prune_resolved_skips: bool = False,
+        scanned_zones: Optional[set] = None,
+    ) -> None:
+        if not events and not prune_resolved_skips:
             return
         cur = [dict(r) for r in (self.get_data("organize_audit") or [])]
 
@@ -576,6 +582,8 @@ class CloudAdultStrm(_PluginBase):
                 key = (src_n, dest_n)
                 if key in incoming_skip_keys or dest_n in resolved_dests or src_n in resolved_srcs:
                     continue
+                if prune_resolved_skips and (scanned_zones is None or str(r.get("zone") or "") in scanned_zones):
+                    continue
                 if key in seen_old_skips:
                     continue
                 seen_old_skips.add(key)
@@ -585,6 +593,8 @@ class CloudAdultStrm(_PluginBase):
                     r["detail"] = f"已连续跳过 {total} 次（源目录滞留同名文件，请核查）"
             remaining_cur.append(r)
 
+        if not new_items and len(remaining_cur) == len(cur):
+            return
         merged = (new_items + remaining_cur)[:MAX_AUDIT_ITEMS]
         self.save_data("organize_audit", merged)
 
@@ -721,12 +731,20 @@ class CloudAdultStrm(_PluginBase):
                 logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             )
             stats = OrganizeStats()
+            clean_zones = set()
             for rule in self._rules:
+                prev_errors = stats.errors
                 org.run_zone(rule, dry_run=self._organize_dry_run, stats=stats)
+                if not self._organize_dry_run and stats.errors == prev_errors:
+                    clean_zones.add(rule.name)
 
             summary = stats.to_dict()
             logger.info(f"[CloudAdultStrm] Organize done (dry={self._organize_dry_run}): {summary}")
-            self._append_organize_audit(self._compact_organize_run_events(stats.events))
+            self._append_organize_audit(
+                self._compact_organize_run_events(stats.events),
+                prune_resolved_skips=bool(clean_zones),
+                scanned_zones=clean_zones,
+            )
             self.save_data(
                 "last_organize_summary",
                 {
