@@ -49,6 +49,7 @@ from .ltx_upgrader import (
     DEFAULT_OLD_CRACK_KEYWORDS,
     LtxUpgrader,
     LtxUpgradeStore,
+    classify_movie_version,
     parse_csv_tokens,
     read_movie_nfo_meta,
 )
@@ -71,7 +72,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.4.3"
+    plugin_version = "2.4.4"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -664,7 +665,18 @@ class CloudAdultStrm(_PluginBase):
         if not code:
             return False
         row = self._ltx_store.get(code.upper())
-        if not row or row.get("status") != "SUBMITTED":
+        if not row:
+            return False
+        status = row.get("status")
+        if status == "SUBMITTED":
+            pass
+        elif status == "DOWNLOAD_FAILED":
+            # Only hand off a recovered DOWNLOAD_FAILED item when an explicit LTX replacement sibling is present
+            already_kw = parse_csv_tokens(self._ltx_already_keywords or DEFAULT_LTX_ALREADY_KEYWORDS)
+            old_kw = parse_csv_tokens(self._ltx_old_crack_keywords or DEFAULT_OLD_CRACK_KEYWORDS)
+            if not any(classify_movie_version(p.name, already_kw, old_kw) == "ltx" for p in sibling_strms):
+                return False
+        else:
             return False
         target_dir = sibling_strms[0].parent if sibling_strms else lib_p.parent
         self._finalize_ltx_code(rule, code.upper(), target_dir, allow_retry=True)

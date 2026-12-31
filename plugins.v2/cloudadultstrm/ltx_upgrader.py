@@ -292,6 +292,25 @@ class LtxUpgradeStore:
                 con.execute("INSERT OR IGNORE INTO failed_ltx_downloads VALUES (?,?)", (identity, code))
             return bool(changed)
 
+    def clear_failed_download(self, code: str, identity: str = "") -> int:
+        """Remove a recovered resource from the failed download blacklist."""
+        norm_code = (code or "").strip().upper()
+        norm_id = (identity or "").strip().lower()
+        if not norm_code:
+            return 0
+        with self._lock, self._connect() as con:
+            if norm_id:
+                cur = con.execute(
+                    "DELETE FROM failed_ltx_downloads WHERE code = ? AND resource_id = ?",
+                    (norm_code, norm_id),
+                )
+            else:
+                cur = con.execute(
+                    "DELETE FROM failed_ltx_downloads WHERE code = ?",
+                    (norm_code,),
+                )
+            return int(cur.rowcount or 0)
+
     def get(self, code: str) -> Optional[dict]:
         with self._lock, self._connect() as con:
             row = con.execute(
@@ -536,6 +555,41 @@ class LtxUpgrader:
         prefix = code.split("-", 1)[0].upper()
         return prefix in self.exclude_prefixes
 
+    @staticmethod
+    def _code_lookup_keys(code: str) -> List[str]:
+        """Return exact uppercase code plus digit-prefix-stripped alias (e.g. 259LUXU-1006 -> LUXU-1006)."""
+        norm = (code or "").strip().upper()
+        if not norm:
+            return []
+        keys = [norm]
+        m = re.fullmatch(r"\d+([A-Z]{2,}-\d+)", norm)
+        if m and m.group(1) not in keys:
+            keys.append(m.group(1))
+        return keys
+
+    def _collect_strms_for_code(self, by_code: Dict[str, List[Path]], code: str) -> List[Path]:
+        """Look up library STRMs for a code, tolerating scraper stripping/adding leading digits (e.g. 259LUXU -> LUXU)."""
+        keys = self._code_lookup_keys(code)
+        found: List[Path] = []
+        seen: Set[str] = set()
+        for k in keys:
+            for p in by_code.get(k) or []:
+                sp = str(p)
+                if sp not in seen:
+                    seen.add(sp)
+                    found.append(p)
+        if not found and keys:
+            target_base = keys[-1]
+            for k, paths in by_code.items():
+                k_keys = self._code_lookup_keys(k)
+                if k_keys and k_keys[-1] == target_base:
+                    for p in paths:
+                        sp = str(p)
+                        if sp not in seen:
+                            seen.add(sp)
+                            found.append(p)
+        return found
+
     def _phase_a_complete_landed_upgrades(
         self,
         rule: ZoneRule,
@@ -543,13 +597,18 @@ class LtxUpgrader:
         report: LtxRunReport,
         target_codes: Optional[Set[str]] = None,
     ) -> None:
-        """Build-before-break: clean old version ONLY after new LTX version is landed with valid NFO.
+        """Verify new LTX version with valid NFO BEFORE deleting old version.
 
-        Supports cleaning both inbox-linked old files AND legacy-library direct 115 files (strictly single-file,
-        verified inside derived media root and guaranteed != new LTX cloud path).
+        Checks both SUBMITTED items and DOWNLOAD_FAILED items (in case an initially failed 115 offline
+        task later succeeded via retry or delay). For DOWNLOAD_FAILED recovery, requires an explicit
+        LTX-tagged .strm + valid NFO (never uses loose mtime fallback).
         """
+        pending_rows = (
+            self.store.list_by_status("SUBMITTED")
+            + self.store.list_by_status("DOWNLOAD_FAILED")
+        )
         submitted_rows = [
-            r for r in self.store.list_by_status("SUBMITTED")
+            r for r in pending_rows
             if r["zone_name"] == rule.name
             and (target_codes is None or str(r["code"]).upper() in target_codes)
         ]
@@ -558,7 +617,8 @@ class LtxUpgrader:
         allowed_prefix = "/" + allowed_media_root.strip("/") + "/"
         for row in submitted_rows:
             code = row["code"]
-            strms = by_code.get(code) or []
+            was_download_failed = row.get("status") == "DOWNLOAD_FAILED"
+            strms = self._collect_strms_for_code(by_code, code)
             old_lib = Path(row["old_library_path"])
             try:
                 old_ino = old_lib.stat().st_ino if old_lib.is_file() else None
@@ -572,8 +632,8 @@ class LtxUpgrader:
                 and classify_movie_version(p.name, self.already_ltx_kw, self.old_crack_kw) == "ltx"
                 and is_valid_nfo(p)
             ]
-            # Fallback: if scraper didn't keep -LTX in filename, accept distinct path+inode landed after submit_at
-            if not new_ltx_strms and sub_epoch > 0:
+            # Fallback (SUBMITTED only): if scraper didn't keep -LTX in filename, accept distinct path+inode landed after submit_at
+            if not new_ltx_strms and not was_download_failed and sub_epoch > 0:
                 for p in strms:
                     if str(p) == str(old_lib) or not is_valid_nfo(p):
                         continue
@@ -618,6 +678,8 @@ class LtxUpgrader:
                     completed_at=now_str,
                     detail=detail,
                 )
+                if was_download_failed:
+                    self.store.clear_failed_download(code, row.get("resource_id") or "")
                 report.completed_replacements += 1
                 report.events.append(
                     {
@@ -742,6 +804,8 @@ class LtxUpgrader:
                 completed_at=now_str,
                 detail=detail,
             )
+            if was_download_failed:
+                self.store.clear_failed_download(code, row.get("resource_id") or "")
             report.completed_replacements += 1
             report.events.append(
                 {
@@ -759,13 +823,13 @@ class LtxUpgrader:
             self._log(f"[LTX] COMPLETED {code}: {detail}")
 
     def complete_single_code(self, rule: ZoneRule, code: str, candidate_dir: Optional[Path] = None) -> LtxRunReport:
-        """Lightweight event-driven handoff: finalize a single SUBMITTED code without full library scan or AVdb call."""
+        """Lightweight event-driven handoff: finalize a single SUBMITTED or recovered DOWNLOAD_FAILED code."""
         report = LtxRunReport()
         norm_code = (code or "").strip().upper()
         if not norm_code:
             return report
         existing = self.store.get(norm_code)
-        if not existing or existing.get("status") != "SUBMITTED" or existing.get("zone_name") != rule.name:
+        if not existing or existing.get("status") not in ("SUBMITTED", "DOWNLOAD_FAILED") or existing.get("zone_name") != rule.name:
             return report
         strms: List[Path] = []
         search_dirs: List[Path] = []
@@ -784,11 +848,12 @@ class LtxUpgrader:
         except OSError:
             inside_lib = False
         if inside_lib:
+            lookup_lowers = [k.lower() for k in self._code_lookup_keys(norm_code)]
             for d in sorted(brand_dir.iterdir()):
                 if (
                     d.is_dir()
                     and d.name != ".ngi-wash-recycle"
-                    and norm_code.lower() in d.name.lower()
+                    and any(kl in d.name.lower() for kl in lookup_lowers)
                     and d not in search_dirs
                 ):
                     search_dirs.append(d)
@@ -798,7 +863,16 @@ class LtxUpgrader:
                 if p.is_file() and str(p) not in seen:
                     seen.add(str(p))
                     strms.append(p)
-        by_code: Dict[str, List[Path]] = {norm_code: strms} if strms else self._scan_library_by_code(rule)
+        old_lib_str = str(existing.get("old_library_path") or "")
+        has_local_ltx = any(
+            str(p) != old_lib_str
+            and classify_movie_version(p.name, self.already_ltx_kw, self.old_crack_kw) == "ltx"
+            and is_valid_nfo(p)
+            for p in strms
+        )
+        by_code: Dict[str, List[Path]] = (
+            {norm_code: strms} if (strms and has_local_ltx) else self._scan_library_by_code(rule)
+        )
         self._phase_a_complete_landed_upgrades(rule, by_code, report, target_codes={norm_code})
         return report
 

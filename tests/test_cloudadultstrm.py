@@ -2633,6 +2633,121 @@ class TestUnifiedMultiSourceLtx(unittest.TestCase):
             self.assertIn("CloudAdultStrm_ltx", svc_ids)
             self.assertIn("CloudAdultStrm_ltx_download_status", svc_ids)
 
+    def test_v244_download_failed_recovery_and_digit_prefix_alias(self):
+        """v2.4.4: DOWNLOAD_FAILED items that later land as valid LTX recover cleanly,
+        delete old 115 files, clear blacklist, and match digit-prefix-stripped codes (259LUXU-1006 -> LUXU-1006)."""
+        from unittest.mock import Mock
+        from cloudadultstrm.ltx_upgrader import (
+            DEFAULT_LTX_ALREADY_KEYWORDS,
+            DEFAULT_OLD_CRACK_KEYWORDS,
+            LtxUpgrader,
+            LtxUpgradeStore,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib" / "JP"
+            # 1) Normal recovered item (ABF-252)
+            abf_dir = lib / "ABF" / "ABF-252 演员A 2025"
+            abf_dir.mkdir(parents=True)
+            abf_new = abf_dir / "ABF-252-LTX破解.strm"
+            abf_new.write_text("http://cd2/115open/media/9KG/9KG_input/JP/ABF-252-LTX.mp4", encoding="utf-8")
+            (abf_dir / "ABF-252-LTX破解.nfo").write_text(
+                "<movie><title>ABF-252</title><premiered>2025-01-01</premiered><actor><name>演员A</name></actor></movie>",
+                encoding="utf-8",
+            )
+            # 2) Digit-prefix stripped item (259LUXU-1006 -> LUXU/LUXU-1006 ...)
+            luxu_dir = lib / "LUXU" / "LUXU-1006 演员B 2018"
+            luxu_dir.mkdir(parents=True)
+            luxu_new = luxu_dir / "LUXU-1006-LTX破解.strm"
+            luxu_new.write_text("http://cd2/115open/media/9KG/9KG_input/JP/259LUXU-1006-LTX.mp4", encoding="utf-8")
+            (luxu_dir / "LUXU-1006-LTX破解.nfo").write_text(
+                "<movie><title>LUXU-1006</title><premiered>2018-06-01</premiered><actor><name>演员B</name></actor></movie>",
+                encoding="utf-8",
+            )
+            # 3) Truly failed item (ROYD-294): only non-LTX file present -> MUST stay DOWNLOAD_FAILED
+            royd_dir = lib / "ROYD" / "ROYD-294 演员C 2026"
+            royd_dir.mkdir(parents=True)
+            royd_old = royd_dir / "ROYD-294-C.strm"
+            royd_old.write_text("http://cd2/115open/media/9KG/JP/ROYD/ROYD-294 演员C 2026/ROYD-294-C.mp4", encoding="utf-8")
+            (royd_dir / "ROYD-294-C.nfo").write_text(
+                "<movie><title>ROYD-294</title><premiered>2026-01-01</premiered></movie>",
+                encoding="utf-8",
+            )
+
+            rule = ZoneRule(
+                "/115open/云下载/9KG/JP",
+                "/115open/media/9KG/9KG_input/JP",
+                str(root / "inbox" / "JP"),
+                str(lib),
+                "/media/JP",
+                "JP",
+            )
+            store = LtxUpgradeStore(root / "ltx.db")
+            idx = InodeIndex(root / "idx.db")
+
+            id_abf = "ed2k:" + "a" * 32
+            id_luxu = "ed2k:" + "b" * 32
+            id_royd = "ed2k:" + "c" * 32
+            for code, old_lib, old_cloud, rid in [
+                ("ABF-252", str(abf_dir / "ABF-252-C.strm"), "/115open/media/9KG/JP/ABF/ABF-252 演员A 2025/ABF-252-C.mp4", id_abf),
+                ("259LUXU-1006", str(lib / "259LUXU/259LUXU-1006/259LUXU-1006-破解.strm"), "/115open/media/9KG/JP/259LUXU/259LUXU-1006/259LUXU-1006-破解.mp4", id_luxu),
+                ("ROYD-294", str(royd_old), "/115open/media/9KG/JP/ROYD/ROYD-294 演员C 2026/ROYD-294-C.mp4", id_royd),
+            ]:
+                store.upsert(
+                    code=code,
+                    zone_name=rule.name,
+                    reason="censored",
+                    status="SUBMITTED",
+                    old_library_path=old_lib,
+                    old_cloud_path=old_cloud,
+                    submitted_at="2026-12-31 01:10:26",
+                    resource_id=rid,
+                )
+                self.assertTrue(store.mark_download_failed(code, rid, "2026-12-31 01:10:26"))
+
+            dav = Mock()
+            dav.delete_file.return_value = True
+            up = LtxUpgrader(
+                rules=[rule],
+                store=store,
+                index=idx,
+                dav=dav,
+                avdb=None,
+                dry_run=False,
+                cleanup_old_after_upgrade=True,
+                extra_sources={"Jasna-LTX": {}},
+                offline_client=Mock(),
+            )
+            rep = up.run()
+            self.assertEqual(rep.completed_replacements, 2)
+            self.assertEqual(store.get("ABF-252")["status"], "COMPLETED")
+            self.assertEqual(store.get("259LUXU-1006")["status"], "COMPLETED")
+            self.assertEqual(store.get("ROYD-294")["status"], "DOWNLOAD_FAILED")
+
+            # Deleted exact 2 old cloud files, never touched ROYD-294
+            deleted_clouds = [call.args[0] for call in dav.delete_file.call_args_list]
+            self.assertIn("/115open/media/9KG/JP/ABF/ABF-252 演员A 2025/ABF-252-C.mp4", deleted_clouds)
+            self.assertIn("/115open/media/9KG/JP/259LUXU/259LUXU-1006/259LUXU-1006-破解.mp4", deleted_clouds)
+            self.assertNotIn("/115open/media/9KG/JP/ROYD/ROYD-294 演员C 2026/ROYD-294-C.mp4", deleted_clouds)
+
+            # Blacklist cleared for recovered links, kept for genuinely failed link
+            blocked = store.failed_download_ids()
+            self.assertNotIn(id_abf, blocked)
+            self.assertNotIn(id_luxu, blocked)
+            self.assertIn(id_royd, blocked)
+
+            # Event handoff checks: _is_active_ltx_wash stays False for DOWNLOAD_FAILED,
+            # while _on_wash_handoff_to_ltx only hands off when LTX sibling is present.
+            plugin = CloudAdultStrm()
+            plugin.get_data_path = lambda: root
+            plugin._ltx_enabled = True
+            plugin._ltx_store = store
+            plugin._ltx_already_keywords = DEFAULT_LTX_ALREADY_KEYWORDS
+            plugin._ltx_old_crack_keywords = DEFAULT_OLD_CRACK_KEYWORDS
+            self.assertFalse(plugin._is_active_ltx_wash(rule, royd_old))
+            self.assertFalse(plugin._on_wash_handoff_to_ltx(rule, royd_old, [royd_old]))
+
 
 if __name__ == "__main__":
     unittest.main()
