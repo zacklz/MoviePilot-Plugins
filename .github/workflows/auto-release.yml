@@ -1,0 +1,125 @@
+name: Auto Release Plugins
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "package.v2.json"
+      - ".github/workflows/auto-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create missing tags and GitHub Releases from package.v2.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          pkg = json.loads(Path("package.v2.json").read_text(encoding="utf-8"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+
+          # Query existing releases (tag names)
+          rel_out = subprocess.check_output(
+              ["gh", "release", "list", "--limit", "200", "--json", "tagName"],
+              text=True,
+          )
+          existing_releases = {item["tagName"] for item in json.loads(rel_out)}
+
+          # Query existing git tags
+          tag_out = subprocess.check_output(["git", "tag", "-l"], text=True)
+          existing_tags = {line.strip() for line in tag_out.splitlines() if line.strip()}
+
+          # Order plugins so CloudAdultStrm is created last when multiple releases are missing,
+          # ensuring it becomes the repository's Latest release on initial backfill.
+          plugin_ids = sorted(pkg.keys(), key=lambda pid: (pid == "CloudAdultStrm", pid))
+
+          created = []
+          for pid in plugin_ids:
+              meta = pkg[pid]
+              version = str(meta.get("version") or "").strip()
+              if not version:
+                  continue
+              tag = f"{pid.lower()}-v{version}"
+              if tag in existing_releases:
+                  print(f"[SKIP] Release already exists for {tag}")
+                  continue
+
+              name = str(meta.get("name") or pid).strip()
+              desc = str(meta.get("description") or "").strip()
+              history = meta.get("history") or {}
+              vkey = f"v{version}"
+              current_note = str(history.get(vkey) or "").strip() or f"发布 {name} {vkey}"
+
+              lines = [
+                  f"## {name} `{vkey}`（`{pid}`）",
+                  "",
+                  f"### 本次更新（{vkey}）",
+                  f"- {current_note}",
+                  "",
+              ]
+
+              # Include up to 15 previous history items inside a collapsible section
+              other_items = [(k, v) for k, v in history.items() if k != vkey][:15]
+              if other_items:
+                  lines.extend([
+                      "<details>",
+                      "<summary>查看近期历史版本变更</summary>",
+                      "",
+                  ])
+                  for hk, hv in other_items:
+                      lines.append(f"- **{hk}**：{hv}")
+                  lines.extend(["", "</details>", ""])
+
+              doc_path = f"plugins.v2/{pid.lower()}/README.md"
+              lines.extend([
+                  "---",
+                  f"- **插件简介**：{desc}" if desc else "",
+                  f"- **完整文档**：[{doc_path}](https://github.com/{repo}/blob/main/{doc_path})" if Path(doc_path).exists() else "",
+                  f"- **MoviePilot 插件商店仓库**：`https://github.com/{repo}`",
+              ])
+              body = "\n".join(line for line in lines if line is not None)
+
+              title = f"{pid} {vkey} — {name}"
+              with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+                  tf.write(body)
+                  notes_file = tf.name
+
+              try:
+                  cmd = [
+                      "gh", "release", "create", tag,
+                      "--title", title,
+                      "--notes-file", notes_file,
+                      "--latest",
+                  ]
+                  if tag not in existing_tags:
+                      cmd.extend(["--target", sha])
+                  print(f"[CREATE] {tag} ({title})")
+                  subprocess.check_call(cmd)
+                  created.append(tag)
+              finally:
+                  Path(notes_file).unlink(missing_ok=True)
+
+          print("Summary created releases:", created or "none")
+          PY
