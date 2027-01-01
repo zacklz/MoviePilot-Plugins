@@ -7,17 +7,44 @@ on:
     paths:
       - "package.v2.json"
       - ".github/workflows/auto-release.yml"
+  pull_request:
+    paths:
+      - "plugins.v2/**"
+      - "tests/**"
+      - "package.v2.json"
+      - ".github/workflows/auto-release.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: auto-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate catalog and run each plugin with isolated SDK stubs
+        run: |
+          python -m json.tool package.v2.json > /dev/null
+          for suite in tests/test_*.py; do
+            python "$suite"
+          done
+
   release:
+    needs: tests
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
